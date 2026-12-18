@@ -1,12 +1,16 @@
 {
+  "id": "./",
   "name": "듣기 노트",
   "short_name": "듣기 노트",
+  "description": "유튜브 링크만 넣으면 문장별 해석이 붙는 쉐도잉 노트",
   "start_url": "./",
+  "scope": "./",
   "display": "standalone",
+  "orientation": "portrait",
   "background_color": "#ffffff",
   "theme_color": "#ffffff",
   "icons": [
     { "src": "icon-180.png", "sizes": "180x180", "type": "image/png" },
-    { "src": "icon-512.png", "sizes": "512x512", "type": "image/png" }
+    { "src": "icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" }
   ]
 }
