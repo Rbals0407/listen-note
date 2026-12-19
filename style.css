@@ -195,3 +195,36 @@ body.study main { padding-top: 6px; }
 .kobox.veil::after { content: ''; }
 
 #tapHint { z-index: 2; }
+
+/* ───────── 장면 고르기 · 한 문장씩 쉐도잉 ───────── */
+body.study:not(.listmode) #ctrl { display: none; }
+.scenes { list-style: none; margin: 8px 0 0; padding: 0; }
+.scenes li { border-top: 1px solid var(--line); }
+.scene {
+  display: grid; grid-template-columns: 52px 1fr; gap: 8px; width: 100%;
+  border: 0; border-radius: 0; padding: 12px 0; text-align: left; font-weight: 500; min-height: 0;
+}
+.scene .t { font-size: 13px; color: var(--soft); font-variant-numeric: tabular-nums; padding-top: 2px; }
+.scene b { font-weight: 700; margin-right: 8px; }
+.scene .first { display: block; margin-top: 2px; font: 500 15px/1.35 "Archivo", "Pretendard", sans-serif; color: var(--soft);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.scene.last { box-shadow: inset 3px 0 0 var(--yellow); padding-left: 8px; }
+
+.shad { display: flex; flex-direction: column; gap: 10px; }
+.sh-top { display: flex; justify-content: space-between; font-size: 13px; color: var(--soft); font-variant-numeric: tabular-nums; }
+.bar { height: 4px; background: var(--line); border-radius: 2px; overflow: hidden; margin-top: -4px; }
+.bar i { display: block; height: 100%; background: var(--ink); }
+.shad .step { margin: 6px 0 0; }
+.shad .say { font-size: 26px; margin: 0; }
+.shad .kobox { padding: 2px 0; }
+.ko.big { font-size: 18px; color: var(--ink); }
+.shad .timer { margin: 4px 0; }
+.shad .timer i { animation: shrink linear forwards; }
+@keyframes shrink { from { width: 100%; } to { width: 0; } }
+button.wide { width: 100%; min-height: 56px; font-size: 18px; margin-top: 6px; }
+.acts { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+.acts.one { grid-template-columns: 1fr; }
+.acts.col { grid-template-columns: 1fr; margin-top: 8px; }
+.acts button { min-height: 46px; font-size: 15px; }
+.acts button.on { background: var(--btn); color: var(--btn-ink); border-color: var(--btn); }
+.shad.done h1 { margin-top: 12px; }

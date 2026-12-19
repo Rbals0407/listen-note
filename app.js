@@ -105,6 +105,12 @@ function renderLogin(msg) {
 let videos = [];
 const STATUS = { processing: '만드는 중…', ready: '', error: '실패 · 눌러서 다시 시도' };
 
+function libProg(id) {
+  const p = prog[id];
+  if (!p || !p.n) return '';
+  return ` 장면 ${p.n}개 · ${p.done.length}개 끝냄`;
+}
+
 async function loadLibrary() {
   const { data, error } = await sb.from('videos').select('*').order('created_at', { ascending: false });
   if (error) return view(`<div class="err">목록을 못 불러왔어요: ${esc(error.message)}</div>`);
@@ -121,7 +127,7 @@ function renderLibrary(msg, busy) {
       (v) => `<li><button class="vid" data-open="${esc(v.id)}">
         <img src="https://i.ytimg.com/vi/${esc(v.youtube_id)}/mqdefault.jpg" alt="" loading="lazy">
         <span><b>${esc(v.title || v.youtube_id)}</b>
-        <span class="meta ${v.status === 'error' ? 'bad' : ''}">${STATUS[v.status] || ''}</span></span>
+        <span class="meta ${v.status === 'error' ? 'bad' : ''}">${STATUS[v.status] || ''}${libProg(v.id)}</span></span>
       </button></li>`
     )
     .join('');
@@ -178,8 +184,84 @@ let rate = local.get('ln.rate', 1);
 let revealed = new Set();
 let lastUserScroll = 0;
 
+// ---------- 장면 나누기 (긴 영상은 2~3분짜리 장면으로) ----------
+// 1분 40초~3분 30초 사이에서 말이 가장 오래 끊긴 곳을 장면 경계로 씀 (모음 영상은 클립이 바뀌는 곳)
+function makeScenes(list) {
+  const out = [];
+  let a = 0;
+  while (a < list.length) {
+    const t0 = list[a].start_sec;
+    let best = -1;
+    let bestGap = -1;
+    let j = a + 1;
+    for (; j < list.length; j++) {
+      const d = list[j].start_sec - t0;
+      if (d < 100) continue;
+      if (d > 210) break;
+      const gap = list[j].start_sec - list[j - 1].end_sec;
+      if (gap > bestGap) {
+        bestGap = gap;
+        best = j;
+      }
+    }
+    let b = best > 0 ? best : j < list.length ? j : list.length;
+    if (b < list.length && list[list.length - 1].end_sec - list[b].start_sec < 60) b = list.length; // 짧은 꼬리는 합치기
+    out.push({ a, b, s: list[a].start_sec, e: list[b - 1].end_sec });
+    a = b;
+  }
+  return out;
+}
+
+// 영상마다 어디까지 했는지 (이 기기에 저장)
+const prog = local.get('ln.prog', {});
+function vp(id) {
+  if (!prog[id]) prog[id] = { n: 0, done: [], at: {}, last: null };
+  return prog[id];
+}
+const saveProg = () => local.set('ln.prog', prog);
+
+let scenes = [];
+let scIdx = 0; // 지금 장면
+let pos = 0; // 장면 안에서 몇 번째 문장
+let step = 0; // 0 듣기 전 · 1 들음 · 2 해석 봄 · 3 혼자 말하기
+let watching = false; // 장면 통째로 보기
+let stopAt = null; // 여기서 멈춤 (한 문장만 틀 때)
+let onStop = null;
+let shadowKey = '';
+
+function stopClip() {
+  stopAt = null;
+  onStop = null;
+  try {
+    if (ready) player.pauseVideo();
+  } catch (e) {
+    /* 무시 */
+  }
+}
+
+function playClip(from, to, cb) {
+  playFrom(from);
+  stopAt = to;
+  onStop = cb || null;
+  markToday();
+}
+
 async function openVideo(id) {
   showStage(true);
+  const r = route();
+  const key = `${id}|${r.sc ?? ''}`;
+  if (key !== shadowKey) {
+    shadowKey = key;
+    stopClip();
+    watching = false;
+    step = 0;
+    if (r.sc != null) {
+      scIdx = +r.sc;
+      pos = vp(id).at[scIdx] || 0;
+      vp(id).last = scIdx;
+      saveProg();
+    }
+  }
   let v = videos.find((x) => x.id === id);
   if (!v) {
     const { data } = await sb.from('videos').select('*').eq('id', id).maybeSingle();
@@ -216,6 +298,7 @@ async function loadSentences() {
     $('vTitle').textContent = v.title || '';
   }
   if (!error) sents = rows || [];
+  if (route().sc != null && (step === 3 || watching) && scenes.length) return; // 말하는 중엔 화면을 다시 그리지 않음
   renderStudy();
 }
 
@@ -273,6 +356,136 @@ function sentHtml(s) {
 
 function renderStudy() {
   if (!cur) return;
+  scenes = makeScenes(sents);
+  const p = vp(cur.id);
+  if (p.n !== scenes.length && cur.status === 'ready') {
+    p.n = scenes.length;
+    saveProg();
+  }
+  const r = route();
+  document.body.classList.toggle('listmode', !!r.all);
+  if (r.all) return renderAll();
+  if (r.sc != null && scenes[+r.sc]) return renderShadow();
+  return renderScenes();
+}
+
+function renderScenes() {
+  const p = vp(cur.id);
+  const items = scenes
+    .map((c, k) => {
+      const n = c.b - c.a;
+      const at = Math.min(p.at[k] || 0, n);
+      const state = p.done.includes(k) ? '끝냄' : at ? `${at} / ${n} 문장` : `${n} 문장`;
+      return `<li><button class="scene${k === p.last ? ' last' : ''}" data-sc="${k}">
+        <span class="t">${fmt(c.s)}</span>
+        <span class="sc-body"><b>장면 ${k + 1}</b><span class="meta">${state}${k === p.last ? ' · 마지막으로 한 곳' : ''}</span>
+        <span class="first">${esc(sents[c.a].en)}</span></span>
+      </button></li>`;
+    })
+    .join('');
+  view(`${statusBox()}
+    ${scenes.length ? `<p class="meta">장면을 골라요. 한 문장씩 듣기, 해석 보기, 따라 하기 순서로 가요.</p><ol class="scenes">${items}</ol>
+    <p class="note"><button class="link" data-a="all">전체 문장 한 번에 보기</button></p>` : ''}`);
+}
+
+const STEP_HINT = [
+  '먼저 들어 봐요. 해석은 아직 가려져 있어요.',
+  '무슨 말인지 먼저 생각해 보고 해석을 봐요.',
+  '이제 따라 하기. 소리를 들으면서 겹쳐서 같이 말해요.',
+  '이제 혼자 한 번 말해요. 다 했으면 다음 문장.',
+];
+const STEP_BTN = ['듣기', '해석 보기', '따라 하기', '다음 문장'];
+
+function renderShadow() {
+  const c = scenes[scIdx];
+  const n = c.b - c.a;
+  const top = `<div class="sh-top"><span>장면 ${scIdx + 1} / ${scenes.length}</span><span>${Math.min(pos + 1, n)} / ${n}</span></div>
+    <div class="bar"><i style="width:${(Math.min(pos, n) / n) * 100}%"></i></div>`;
+  if (watching) {
+    view(`<div class="shad">${top}
+      <p class="step">장면 ${scIdx + 1} 통째로 보는 중. 이번엔 멈추지 않아요.</p>
+      <div id="wLine" class="say"></div>
+      <div class="acts one"><button data-a="wStop">그만 보기</button></div></div>`);
+    return;
+  }
+  if (pos >= n) {
+    const next = scenes[scIdx + 1];
+    view(`<div class="shad done">${top}
+      <h1>장면 ${scIdx + 1} 끝</h1>
+      <p class="meta">문장 ${n}개를 다 따라 했어요. 마지막으로 장면을 멈추지 않고 한 번 봐요.</p>
+      <div class="acts col">
+        <button class="main" data-a="watch">장면 통째로 보기</button>
+        ${next ? `<button data-a="nextScene">다음 장면 (장면 ${scIdx + 2})</button>` : '<p class="meta">이 영상의 마지막 장면이에요.</p>'}
+        <button data-a="again">이 장면 처음부터 다시</button>
+        <button data-a="toScenes">장면 목록</button>
+      </div></div>`);
+    return;
+  }
+  const s = sents[c.a + pos];
+  const ex = (s.expressions || []).map((x) => `<li><span class="mark">${esc(x.phrase)}</span> ${esc(x.meaning)}</li>`).join('');
+  const ko = s.ko
+    ? `<div class="ko big">${esc(s.ko)}</div>${ex ? `<ul class="ex">${ex}</ul>` : ''}`
+    : `<div class="ko wait">해석 만드는 중</div>`;
+  const dur = Math.max(1.5, (s.end_sec - s.start_sec) * 1.4 + 1);
+  view(`<div class="shad">${top}
+    <p class="step">${STEP_HINT[step]}</p>
+    <div class="say">${esc(s.en)}</div>
+    <div class="kobox${step >= 2 ? '' : ' veil'}" data-a="${step >= 2 ? '' : 'peek'}">${ko}</div>
+    ${step === 3 ? `<div class="timer"><i style="animation-duration:${dur}s"></i></div>` : ''}
+    <button class="main wide" data-a="sMain">${STEP_BTN[step]}</button>
+    <div class="acts">
+      <button data-a="sPrev" ${pos === 0 ? 'disabled' : ''}>이전</button>
+      <button data-a="sAgain">다시 듣기</button>
+      <button data-a="slow" class="${rate < 1 ? 'on' : ''}">느리게</button>
+    </div></div>`);
+}
+
+function curSent() {
+  const c = scenes[scIdx];
+  return c ? sents[c.a + pos] : null;
+}
+
+function savePos() {
+  const p = vp(cur.id);
+  p.at[scIdx] = pos;
+  p.last = scIdx;
+  const c = scenes[scIdx];
+  if (c && pos >= c.b - c.a && !p.done.includes(scIdx)) p.done.push(scIdx);
+  saveProg();
+}
+
+function shadowMain() {
+  const s = curSent();
+  if (!s) return;
+  if (step === 0) {
+    step = 1;
+    renderShadow();
+    playClip(s.start_sec, s.end_sec);
+  } else if (step === 1) {
+    step = 2;
+    renderShadow();
+  } else if (step === 2) {
+    playClip(s.start_sec, s.end_sec, () => {
+      step = 3;
+      renderShadow();
+    });
+  } else {
+    pos++;
+    savePos();
+    const nx = curSent();
+    const c = scenes[scIdx];
+    if (nx && pos < c.b - c.a) {
+      step = 1;
+      renderShadow();
+      playClip(nx.start_sec, nx.end_sec);
+    } else {
+      step = 0;
+      renderShadow();
+    }
+  }
+}
+
+function renderAll() {
   const list = sents.map(sentHtml).join('');
   const keep = $('view').scrollTop;
   view(`${statusBox()}<ol class="sents">${list}</ol>`);
@@ -399,6 +612,22 @@ setInterval(() => {
   } catch (e) {
     return;
   }
+  if (stopAt != null && state === YT.PlayerState.PLAYING && t >= stopAt + 0.15) {
+    player.pauseVideo();
+    const f = onStop;
+    stopAt = null;
+    onStop = null;
+    if (f) f();
+    return;
+  }
+  if (watching && state === YT.PlayerState.PLAYING) {
+    const el = $('wLine');
+    const i = findIdx(t);
+    const s = sents.find((x) => x.idx === i);
+    if (el && s && el.textContent !== s.en) el.textContent = s.en;
+    return;
+  }
+  if (!route().all) return;
   if (repeatIdx != null && state === YT.PlayerState.PLAYING) {
     const s = sents.find((x) => x.idx === repeatIdx);
     if (s && (t >= s.end_sec + 0.25 || t < s.start_sec - 1)) {
@@ -446,6 +675,8 @@ function onRoute() {
   if (r.v) openVideo(r.v);
   else {
     cur = null;
+    shadowKey = '';
+    stopClip();
     try {
       if (ready) player.pauseVideo();
     } catch (e) {
@@ -490,6 +721,16 @@ document.addEventListener('click', async (e) => {
     location.hash = `v=${open.dataset.open}`;
     return;
   }
+  const sc = e.target.closest('[data-sc]');
+  if (sc && cur) {
+    location.hash = `v=${cur.id}&sc=${sc.dataset.sc}`;
+    return;
+  }
+  if (route().sc != null && e.target.closest('.shad .veil')) {
+    step = Math.max(step, 2);
+    renderShadow();
+    return;
+  }
   const veil = e.target.closest('.veil');
   if (veil) {
     revealed.add(+veil.dataset.reveal);
@@ -511,7 +752,58 @@ document.addEventListener('click', async (e) => {
   const b = e.target.closest('[data-a]');
   if (!b) return;
   const a = b.dataset.a;
-  if (a === 'back') location.hash = '';
+  const r0 = route();
+  if (a === 'back') location.hash = r0.v && (r0.sc != null || r0.all) ? `v=${r0.v}` : '';
+  else if (a === 'all' && cur) location.hash = `v=${cur.id}&all=1`;
+  else if (a === 'toScenes' && cur) location.hash = `v=${cur.id}`;
+  else if (a === 'sMain') shadowMain();
+  else if (a === 'sAgain') {
+    const s = curSent();
+    if (s) {
+      if (step === 0) step = 1;
+      if (step === 3) step = 2;
+      renderShadow();
+      playClip(s.start_sec, s.end_sec, step === 2 ? () => { step = 3; renderShadow(); } : null);
+    }
+  } else if (a === 'sPrev') {
+    if (pos > 0) {
+      pos--;
+      savePos();
+      step = 1;
+      renderShadow();
+      const s = curSent();
+      playClip(s.start_sec, s.end_sec);
+    }
+  } else if (a === 'slow') {
+    rate = rate < 1 ? 1 : 0.75;
+    local.set('ln.rate', rate);
+    try {
+      if (ready) player.setPlaybackRate(rate);
+    } catch (err) {
+      /* 무시 */
+    }
+    syncCtrl();
+    if (step !== 3) renderShadow();
+    else b.classList.toggle('on', rate < 1);
+  } else if (a === 'watch') {
+    const c = scenes[scIdx];
+    watching = true;
+    renderShadow();
+    playClip(c.s, c.e, () => {
+      watching = false;
+      renderShadow();
+    });
+  } else if (a === 'wStop') {
+    watching = false;
+    stopClip();
+    renderShadow();
+  } else if (a === 'nextScene' && cur) location.hash = `v=${cur.id}&sc=${scIdx + 1}`;
+  else if (a === 'again') {
+    pos = 0;
+    step = 0;
+    savePos();
+    renderShadow();
+  }
   else if (a === 'repeat') {
     setRepeat(repeatIdx != null ? null : activeIdx >= 0 ? activeIdx : sents.length ? sents[0].idx : null);
   } else if (a === 'rate') {
