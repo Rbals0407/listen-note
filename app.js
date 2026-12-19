@@ -1040,3 +1040,54 @@ function start() {
 
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('./sw.js').catch(() => {});
 start();
+
+// ---------- 자동 업데이트 ----------
+// 앱을 열 때와 돌아올 때 사이트 파일이 바뀌었는지 보고, 바뀌었으면 새로고침.
+// 쉐도잉 중이거나 뭘 입력하는 중이면 기다렸다가 목록으로 나왔을 때 바꿈.
+const bootVer = local.get('ln.ver', null); // 지금 켜진 화면의 버전
+let newVer = null;
+let checking = false;
+
+async function checkUpdate() {
+  if (checking || navigator.onLine === false) return;
+  checking = true;
+  try {
+    const texts = await Promise.all(
+      ['./', 'app.js', 'style.css', 'config.js'].map(async (f) => {
+        const r = await fetch(f, { cache: 'no-cache' });
+        if (!r.ok) throw new Error(String(r.status));
+        return r.text();
+      })
+    );
+    let h = 5381;
+    for (const ch of texts.join('\n')) h = ((h * 33) ^ ch.codePointAt(0)) >>> 0;
+    const ver = h.toString(36);
+    newVer = ver === bootVer ? null : ver;
+    applyUpdate();
+  } catch (e) {
+    /* 인터넷이 끊겼으면 다음에 */
+  } finally {
+    checking = false;
+  }
+}
+
+function canReload() {
+  const r = route();
+  if (r.sc != null || r.all || partBusy.size) return false;
+  return ![...document.querySelectorAll('#view input')].some((i) => i.value || i.disabled || i === document.activeElement);
+}
+
+function applyUpdate() {
+  if (!newVer || !canReload()) return;
+  if (Date.now() - local.get('ln.verAt', 0) < 60000) return; // 연달아 새로고침하지 않게
+  local.set('ln.ver', newVer);
+  local.set('ln.verAt', Date.now());
+  if (local.get('ln.ver', null) !== newVer) return; // 저장이 안 되면 계속 새로고침될 수 있어서 그만둠
+  location.reload();
+}
+
+checkUpdate();
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) checkUpdate();
+});
+window.addEventListener('hashchange', applyUpdate);
