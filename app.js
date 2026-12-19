@@ -560,10 +560,11 @@ function renderShadow() {
     <div class="kobox${step >= 3 ? '' : ' veil'}">${ko}</div>
     ${step === 4 ? `<div class="timer"><i style="animation-duration:${dur}s"></i></div>` : ''}
     <button class="main wide" data-a="sMain">${STEP_BTN[step]}</button>
-    <div class="acts">
+    <div class="acts four">
       <button data-a="sPrev" ${pos === 0 ? 'disabled' : ''}>이전</button>
       <button data-a="sAgain">다시 듣기</button>
       <button data-a="slow" class="${rate < 1 ? 'on' : ''}">느리게</button>
+      <button data-a="sSkip">넘기기</button>
     </div></div>`);
 }
 
@@ -602,20 +603,20 @@ function shadowMain() {
       step = 4;
       renderShadow();
     });
-  } else {
-    pos++;
-    savePos();
-    const nx = curSent();
-    const c = scenes[scIdx];
-    if (nx && pos < c.b - c.a) {
-      step = 1;
-      renderShadow();
-      playClip(nx.start_sec, nx.end_sec);
-    } else {
-      step = 0;
-      renderShadow();
-    }
-  }
+  } else nextSentence();
+}
+
+// 다음 문장으로 (남은 단계가 있어도 바로 넘어감)
+function nextSentence() {
+  const c = scenes[scIdx];
+  if (!c || pos >= c.b - c.a) return;
+  stopClip();
+  pos++;
+  savePos();
+  const nx = pos < c.b - c.a ? curSent() : null;
+  step = nx ? 1 : 0;
+  renderShadow();
+  if (nx) playClip(nx.start_sec, nx.end_sec);
 }
 
 function renderAll() {
@@ -891,6 +892,7 @@ document.addEventListener('click', async (e) => {
   else if (a === 'all' && cur) location.hash = `v=${cur.id}&all=1`;
   else if (a === 'toScenes' && cur) location.hash = `v=${cur.id}`;
   else if (a === 'sMain') shadowMain();
+  else if (a === 'sSkip') nextSentence();
   else if (a === 'partRetry') {
     delete partErr[`${cur.id}|${scIdx}`];
     delete partTries[`${cur.id}|${scIdx}`];

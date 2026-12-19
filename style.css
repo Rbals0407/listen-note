@@ -231,3 +231,5 @@ button.wide { width: 100%; min-height: 56px; font-size: 18px; margin-top: 6px; }
 .acts.two { grid-template-columns: 1fr 1fr; }
 .say[hidden] { display: none; }
 .shad .say.hidden { cursor: pointer; }
+.acts.four { grid-template-columns: repeat(4, 1fr); }
+.acts.four button { padding: 0 4px; white-space: nowrap; }
