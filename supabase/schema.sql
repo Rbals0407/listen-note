@@ -10,9 +10,15 @@ create table if not exists public.videos (
   status      text not null default 'processing',  -- processing(만드는 중) | ready(완료) | error(실패)
   source      text,                                 -- captions(유튜브 자막) | gemini(Gemini가 영상을 듣고 만듦)
   error       text,
+  progress    jsonb not null default '{}',             -- 긴 영상을 나눠 처리할 때 어디까지 했는지
   created_at  timestamptz not null default now(),
+  updated_at  timestamptz not null default now(),      -- 마지막으로 일한 시간 (멈춘 걸 알아채는 데 씀)
   unique (user_id, youtube_id)
 );
+
+-- (이전 버전에서 업데이트할 때: 새 칸 추가. 이 파일 전체를 다시 Run 해도 안전해요)
+alter table public.videos add column if not exists progress   jsonb not null default '{}';
+alter table public.videos add column if not exists updated_at timestamptz not null default now();
 
 -- 2) 문장 (타임스탬프 + 영어 + 해석 + 핵심 표현)
 create table if not exists public.sentences (

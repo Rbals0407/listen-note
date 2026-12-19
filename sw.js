@@ -1,6 +1,6 @@
 // 듣기 노트 서비스 워커: 홈 화면 앱으로 설치되게 하고, 인터넷이 끊겨도 화면은 뜨게 함
 // 항상 새 버전을 먼저 가져오고(network-first), 실패할 때만 저장해 둔 걸 씀
-const CACHE = 'ln-v2';
+const CACHE = 'ln-v3';
 const SHELL = ['./', './index.html', './style.css', './app.js', './config.js', './manifest.webmanifest', './icon-180.png', './icon-512.png'];
 
 self.addEventListener('install', (e) => {

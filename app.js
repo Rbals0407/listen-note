@@ -103,7 +103,7 @@ function renderLogin(msg) {
 
 // ---------- 3) 영상 목록 ----------
 let videos = [];
-const STATUS = { processing: '만드는 중…', ready: '', error: '실패' };
+const STATUS = { processing: '만드는 중…', ready: '', error: '실패 · 눌러서 다시 시도' };
 
 async function loadLibrary() {
   const { data, error } = await sb.from('videos').select('*').order('created_at', { ascending: false });
@@ -219,15 +219,35 @@ async function loadSentences() {
   renderStudy();
 }
 
+const kicked = new Set(); // 멈춘 작업을 이번에 이미 다시 깨웠는지
+const STALE_MS = 3 * 60 * 1000;
+
 function statusBox() {
   const v = cur;
   const total = sents.length;
   const done = sents.filter((s) => s.ko).length;
+  const p = v.progress || {};
+  if (!('updated_at' in v)) {
+    return `<div class="box bad">Supabase 표를 새 버전으로 바꿔야 해요. SQL Editor에서 schema.sql 전체를 다시 Run 해 주세요.</div>`;
+  }
   if (v.status === 'processing') {
-    return `<div class="box">${total ? `해석 만드는 중… ${done} / ${total}` : '자막을 가져오는 중…'}<span class="meta"> 화면을 닫아도 계속 만들어져요.</span></div>`;
+    const stale = Date.now() - new Date(v.updated_at).getTime() > STALE_MS;
+    if (stale && !kicked.has(v.id)) {
+      kicked.add(v.id);
+      callFn({ action: 'continue', video_id: v.id }).catch(() => {});
+    }
+    let msg = '자막을 가져오는 중…';
+    if (p.stage === 'transcribe') {
+      msg = `유튜브 자막을 못 가져와서 Gemini가 영상을 듣고 받아 적는 중… ${fmt(p.next || 0)}까지 했어요`;
+    } else if (p.stage === 'translate' || total) {
+      msg = `해석 만드는 중… ${done} / ${total}`;
+    }
+    return `<div class="box">${esc(msg)}<span class="meta"> 화면을 닫아도 계속 만들어져요.</span>${
+      stale ? `<br><button data-a="resume">이어서 하기</button>` : ''
+    }</div>`;
   }
   if (v.status === 'error') {
-    return `<div class="box bad">${esc(v.error || '실패했어요.')}<br><button data-a="retry">다시 시도</button></div>`;
+    return `<div class="box bad">${esc(v.error || '실패했어요.')}<br><button data-a="resume">멈춘 곳부터 다시</button> <button data-a="retry">처음부터 다시</button></div>`;
   }
   let h = '';
   if (total && done < total) h += `<div class="box">해석이 ${total - done}개 비어 있어요. <button data-a="fill">남은 해석 만들기</button></div>`;
@@ -389,6 +409,11 @@ setInterval(() => {
   if (state === YT.PlayerState.PLAYING) setActive(findIdx(t));
 }, 100);
 
+// 만드는 중이면 30초마다 새로 확인 (실시간 연결이 끊겨도 진행 상황이 보이게, 멈추면 다시 깨우기)
+setInterval(() => {
+  if (cur && cur.status === 'processing' && !document.hidden && route().v) loadSentences();
+}, 30000);
+
 // ---------- 실시간 동기화 ----------
 let channel = null;
 let timerLib = null;
@@ -514,6 +539,9 @@ document.addEventListener('click', async (e) => {
   } else if (a === 'retry' && cur) {
     b.disabled = true;
     callFn({ url: cur.youtube_id, force: true }).then(loadSentences, (err) => alert(err.message));
+  } else if (a === 'resume' && cur) {
+    b.disabled = true;
+    callFn({ action: 'continue', video_id: cur.id, resume: true }).then(loadSentences, (err) => alert(err.message));
   } else if (a === 'fill' && cur) {
     b.disabled = true;
     callFn({ action: 'translate', video_id: cur.id }).then(loadSentences, (err) => alert(err.message));

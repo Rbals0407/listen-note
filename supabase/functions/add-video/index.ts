@@ -1,6 +1,7 @@
 // 듣기 노트 Edge Function: add-video
 // - POST { url }                         → 유튜브 자막을 가져와 문장으로 나누고, Gemini로 해석·핵심 표현을 만들어 저장
 // - POST { action: "translate", video_id } → 해석이 빠진 문장만 다시 만들기
+// - POST { action: "continue", video_id }  → 멈춘 작업 이어 가기 (긴 영상은 여러 번 나눠서 처리)
 //
 // 필요한 Secrets: GEMINI_API_KEY (필수), ALLOWED_EMAIL (권장), GEMINI_MODEL (선택)
 // 이 파일 하나만으로 동작해요 (외부 import 없음). 대시보드 편집기에 그대로 붙여넣어도 돼요.
@@ -186,6 +187,7 @@ const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML,
 async function fetchCaptions(vid: string): Promise<{ title: string; words: Word[] }> {
   const page = await fetch(`https://www.youtube.com/watch?v=${vid}&hl=en`, {
     headers: { "User-Agent": UA, "Accept-Language": "en-US,en;q=0.9", Cookie: "CONSENT=YES+1; SOCS=CAI" },
+    signal: AbortSignal.timeout(15000),
   });
   const html = await page.text();
   const key = html.match(/"INNERTUBE_API_KEY":"([^"]+)"/)?.[1];
@@ -195,6 +197,7 @@ async function fetchCaptions(vid: string): Promise<{ title: string; words: Word[
     method: "POST",
     headers: { "Content-Type": "application/json", "User-Agent": UA },
     body: JSON.stringify({ context: { client: { clientName: "ANDROID", clientVersion: "20.10.38" } }, videoId: vid }),
+    signal: AbortSignal.timeout(15000),
   });
   const player = await pr.json();
   if (player?.videoDetails?.title) title = player.videoDetails.title;
@@ -203,7 +206,7 @@ async function fetchCaptions(vid: string): Promise<{ title: string; words: Word[
   const track = en.find((t) => t.kind !== "asr") || en[0];
   if (!track?.baseUrl) throw new Error(tracks.length ? "no english captions" : "no captions");
   const base = String(track.baseUrl).replace(/&fmt=[^&]*/, "");
-  const r = await fetch(base + "&fmt=json3", { headers: { "User-Agent": UA } });
+  const r = await fetch(base + "&fmt=json3", { headers: { "User-Agent": UA }, signal: AbortSignal.timeout(15000) });
   const body = await r.text();
   let words: Word[] = [];
   try {
@@ -212,7 +215,7 @@ async function fetchCaptions(vid: string): Promise<{ title: string; words: Word[
     words = wordsFromXml(body);
   }
   if (!words.length) {
-    const r2x = await fetch(base, { headers: { "User-Agent": UA } });
+    const r2x = await fetch(base, { headers: { "User-Agent": UA }, signal: AbortSignal.timeout(15000) });
     words = wordsFromXml(await r2x.text());
   }
   if (!words.length) throw new Error("empty captions");
@@ -221,7 +224,7 @@ async function fetchCaptions(vid: string): Promise<{ title: string; words: Word[
 
 async function fetchTitle(vid: string): Promise<string> {
   try {
-    const r = await fetch(`https://www.youtube.com/oembed?format=json&url=https://www.youtube.com/watch?v=${vid}`);
+    const r = await fetch(`https://www.youtube.com/oembed?format=json&url=https://www.youtube.com/watch?v=${vid}`, { signal: AbortSignal.timeout(8000) });
     if (r.ok) return (await r.json()).title || "";
   } catch {
     /* 제목 없이 진행 */
@@ -230,30 +233,47 @@ async function fetchTitle(vid: string): Promise<string> {
 }
 
 // ───────────────────────── Gemini ─────────────────────────
-async function gemini(parts: any[], schema: any, tries = 3): Promise<any> {
+class GeminiError extends Error {
+  status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
+  }
+}
+
+// simplify=false: 400 오류를 그대로 돌려줌 (영상 옵션을 바꿔 가며 다시 시도할 때)
+async function gemini(parts: any[], schema: any, opts: { tries?: number; simplify?: boolean; extra?: any } = {}): Promise<any> {
+  const tries = opts.tries ?? 3;
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${MODEL}:generateContent`;
-  const generationConfig: any = { responseMimeType: "application/json", responseSchema: schema, temperature: 0.3 };
+  const generationConfig: any = { responseMimeType: "application/json", responseSchema: schema, temperature: 0.3, ...(opts.extra || {}) };
   // 생각(thinking)을 줄여서 빠르게: 모델 세대마다 설정 이름이 달라요
   if (/^gemini-2\.5-flash/.test(MODEL)) generationConfig.thinkingConfig = { thinkingBudget: 0 };
   else if (/^gemini-3/.test(MODEL) && /flash/.test(MODEL)) generationConfig.thinkingConfig = { thinkingLevel: "low" };
-  let last = "";
-  let simplified = false;
+  let last = new GeminiError(0, "Gemini 응답 없음");
+  let simplified = opts.simplify === false;
   for (let k = 0; k < tries + 1; k++) {
-    const r = await fetch(url, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", "x-goog-api-key": GEMINI_KEY },
-      body: JSON.stringify({ contents: [{ role: "user", parts }], generationConfig }),
-    });
+    let r: Response;
+    try {
+      r = await fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "x-goog-api-key": GEMINI_KEY },
+        body: JSON.stringify({ contents: [{ role: "user", parts }], generationConfig }),
+        signal: AbortSignal.timeout(110000),
+      });
+    } catch (e) {
+      last = new GeminiError(0, "Gemini 응답이 너무 오래 걸렸어요");
+      continue;
+    }
     if (r.ok) {
       const data = await r.json();
       const text = (data?.candidates?.[0]?.content?.parts || []).map((p: any) => p.text || "").join("");
       try {
-        return JSON.parse(text);
+        return JSON.parse(text.replace(/^```(?:json)?\s*|\s*```$/g, ""));
       } catch {
-        last = "Gemini 응답을 읽지 못했어요";
+        last = new GeminiError(0, "Gemini 응답을 읽지 못했어요");
       }
     } else {
-      last = `Gemini 오류 ${r.status}: ${(await r.text()).slice(0, 200)}`;
+      last = new GeminiError(r.status, `Gemini 오류 ${r.status}: ${(await r.text()).slice(0, 300)}`);
       // 400: 모델이 설정 일부를 안 받을 수 있음 → 한 번만 단순한 설정으로 다시
       if (r.status === 400 && !simplified) {
         simplified = true;
@@ -265,7 +285,7 @@ async function gemini(parts: any[], schema: any, tries = 3): Promise<any> {
       await new Promise((res) => setTimeout(res, r.status === 429 ? 8000 * (k + 1) : 1500));
     }
   }
-  throw new Error(last);
+  throw last;
 }
 
 const EXPR_SCHEMA = {
@@ -300,41 +320,89 @@ ${JSON.stringify(batch.map((s) => ({ i: s.idx, en: s.en })))}`;
   return map;
 }
 
-// 유튜브 자막을 못 가져왔을 때: Gemini가 영상을 직접 듣고 문장·시간·해석을 만듦 (시간은 대략적)
-async function sentencesFromVideo(vid: string, title: string): Promise<Sent[]> {
-  const prompt = `이 유튜브 영상${title ? ` "${title}"` : ""}에서 말하는 영어를 처음부터 끝까지 빠짐없이 문장 단위로 받아 적어 주세요.
-- start, end: 그 문장을 말하기 시작하고 끝나는 시간(초, 소수점 1자리). 최대한 정확하게.
-${TRANSLATE_RULES}
-- 노래 가사·효과음은 빼고, 사람이 말하는 영어만.
-답은 JSON 배열: [{"start": 1.2, "end": 3.4, "en": "...", "ko": "...", "expressions": [{"phrase": "...", "meaning": "..."}]}]`;
+// "1:23.4", "83.4", 83.4 → 초
+export function toSec(v: unknown): number {
+  if (typeof v === "number") return v;
+  const s = String(v ?? "").trim();
+  if (/^\d+(\.\d+)?$/.test(s)) return parseFloat(s);
+  const parts = s.split(":").map((x) => parseFloat(x));
+  if (parts.some((x) => !isFinite(x))) return NaN;
+  return parts.reduce((a, x) => a * 60 + x, 0);
+}
+
+// Gemini가 클립 기준 시간을 줬는지, 전체 영상 기준 시간을 줬는지 판단해서 전체 기준으로 맞춤
+export function toAbsolute<T extends { start: number; end: number }>(rows: T[], from: number, to: number): T[] {
+  if (!rows.length || from <= 0) return rows;
+  const starts = rows.map((r) => r.start);
+  const absolute = Math.min(...starts) >= from - 5 && Math.max(...starts) <= to + 5;
+  return absolute ? rows : rows.map((r) => ({ ...r, start: r.start + from, end: r.end + from }));
+}
+
+// 유튜브 자막을 못 가져왔을 때: Gemini가 영상의 한 구간(5분)을 듣고 영어 문장과 시간을 받아 적음
+const WINDOW = 300;
+// 영상 옵션은 모델마다 받는 게 달라서, 되는 걸 찾을 때까지 단순한 쪽으로 바꿔 가며 시도
+const VIDEO_VARIANTS = [
+  (from: number, to: number) => ({
+    part: { mediaProcessing: "STATIC", videoMetadata: { startOffset: `${from}s`, endOffset: `${to}s`, contentLayers: ["AUDIO", "TRANSCRIPT"] } },
+    extra: {},
+  }),
+  (from: number, to: number) => ({
+    part: { mediaProcessing: "STATIC", videoMetadata: { startOffset: `${from}s`, endOffset: `${to}s` } },
+    extra: { mediaResolution: "MEDIA_RESOLUTION_LOW" },
+  }),
+  (from: number, to: number) => ({ part: { videoMetadata: { startOffset: `${from}s`, endOffset: `${to}s` } }, extra: {} }),
+];
+
+type WindowResult = { rows: Sent[]; end: boolean; variant: number };
+
+async function transcribeWindow(vid: string, title: string, from: number, variantStart: number): Promise<WindowResult> {
+  const to = from + WINDOW;
+  const prompt = `이 클립은 유튜브 영상${title ? ` "${title}"` : ""}의 ${from}초~${to}초 부분이에요.
+클립에서 사람이 말하는 영어를 빠짐없이 문장 단위로 받아 적어 주세요. 노래 가사·효과음은 빼요.
+- start, end: 그 문장을 말하기 시작하고 끝나는 시간. 클립 시작을 0으로 한 "분:초.소수" 형식 (예: "1:05.3"). 최대한 정확하게.
+- en: 들은 그대로의 영어 문장 (대문자·문장부호 포함).
+- 클립 끝에서 잘린 문장도 들린 데까지 적어요.
+답은 JSON 배열: [{"start": "0:01.2", "end": "0:03.4", "en": "..."}]. 영어가 하나도 없으면 [].`;
   const schema = {
     type: "ARRAY",
     items: {
       type: "OBJECT",
-      properties: {
-        start: { type: "NUMBER" },
-        end: { type: "NUMBER" },
-        en: { type: "STRING" },
-        ko: { type: "STRING" },
-        expressions: EXPR_SCHEMA,
-      },
-      required: ["start", "end", "en", "ko"],
+      properties: { start: { type: "STRING" }, end: { type: "STRING" }, en: { type: "STRING" } },
+      required: ["start", "end", "en"],
     },
   };
-  const res = await gemini([{ file_data: { file_uri: `https://www.youtube.com/watch?v=${vid}` } }, { text: prompt }], schema, 2);
-  const rows = (Array.isArray(res) ? res : [])
-    .filter((r) => r && r.en && isFinite(r.start))
-    .sort((a, b) => a.start - b.start)
-    .map((r, idx) => ({
-      idx,
-      start_sec: r2(+r.start),
-      end_sec: r2(Math.max(+r.end || 0, +r.start + 0.8)),
-      en: String(r.en).trim(),
-      ko: String(r.ko || "").trim() || null,
-      expressions: Array.isArray(r.expressions) ? r.expressions.slice(0, 2) : [],
-    }));
-  for (let i = 0; i < rows.length - 1; i++) if (rows[i].end_sec > rows[i + 1].start_sec) rows[i].end_sec = rows[i + 1].start_sec;
-  return rows;
+  let lastErr: GeminiError | null = null;
+  for (let v = variantStart; v < VIDEO_VARIANTS.length; v++) {
+    const { part, extra } = VIDEO_VARIANTS[v](from, to);
+    try {
+      const res = await gemini(
+        [{ fileData: { fileUri: `https://www.youtube.com/watch?v=${vid}` }, ...part }, { text: prompt }],
+        schema,
+        { tries: 2, simplify: false, extra }
+      );
+      let rows = (Array.isArray(res) ? res : [])
+        .map((r) => ({ start: toSec(r?.start), end: toSec(r?.end), en: String(r?.en || "").trim() }))
+        .filter((r) => r.en && isFinite(r.start));
+      rows = toAbsolute(rows, from, to);
+      const out = rows
+        .filter((r) => r.start >= from - 1 && r.start < to + 1)
+        .sort((a, b) => a.start - b.start)
+        .map((r) => ({
+          idx: 0,
+          start_sec: r2(Math.max(0, r.start)),
+          end_sec: r2(Math.max(isFinite(r.end) ? r.end : 0, r.start + 0.8)),
+          en: r.en,
+        }));
+      return { rows: out, end: false, variant: v };
+    } catch (e) {
+      lastErr = e as GeminiError;
+      if (lastErr.status !== 400) throw lastErr; // 한도·서버 문제는 옵션을 바꿔도 같음
+      // 시작 시간이 영상 길이를 넘으면 400 → 영상 끝
+      if (from > 0 && /offset|duration|length|exceed|beyond|longer/i.test(lastErr.message)) return { rows: [], end: true, variant: v };
+    }
+  }
+  if (from > 0) return { rows: [], end: true, variant: variantStart }; // 모든 옵션이 400이면 영상 끝으로 봄
+  throw lastErr ?? new Error("Gemini가 영상을 읽지 못했어요");
 }
 
 // ───────────────────────── DB (사용자 토큰으로 → RLS 적용) ─────────────────────────
@@ -361,20 +429,42 @@ function db(token: string, apikey: string) {
     del: (path: string) => call(path, { method: "DELETE", headers: { Prefer: "return=minimal" } }),
   };
 }
+type DB = ReturnType<typeof db>;
 
-async function translateMissing(D: ReturnType<typeof db>, video: any) {
+const now = () => new Date().toISOString();
+async function setVideo(D: DB, id: string, patch: Record<string, unknown>) {
+  await D.patch(`videos?id=eq.${id}`, { ...patch, updated_at: now() });
+}
+
+async function insertSentences(D: DB, videoId: string, rows: Sent[]) {
+  for (let i = 0; i < rows.length; i += 200) {
+    await D.upsert(
+      "sentences",
+      rows.slice(i, i + 200).map((s) => ({
+        video_id: videoId,
+        idx: s.idx,
+        start_sec: s.start_sec,
+        end_sec: s.end_sec,
+        en: s.en,
+        ko: s.ko ?? null,
+        expressions: s.expressions ?? [],
+      })),
+      "video_id,idx"
+    );
+  }
+}
+
+// 해석이 빠진 문장 중 최대 120개(40개씩 3개 동시)만 이번에 만들고, 남은 개수를 돌려줌
+async function translateSome(D: DB, video: any): Promise<{ left: number; done: number; err: string }> {
   const all: Sent[] = await D.get(`sentences?video_id=eq.${video.id}&select=idx,start_sec,end_sec,en,ko,expressions&order=idx`);
   const todo = all.filter((s) => !s.ko);
   const SIZE = 40;
   const batches: Sent[][] = [];
-  for (let i = 0; i < todo.length; i += SIZE) batches.push(todo.slice(i, i + SIZE));
-  let failed = 0;
-  let lastErr = "";
-  // 동시에 3개씩 (무료 등급 요청 한도 고려)
-  let next = 0;
-  const worker = async () => {
-    while (next < batches.length) {
-      const b = batches[next++];
+  for (let i = 0; i < Math.min(todo.length, SIZE * 3); i += SIZE) batches.push(todo.slice(i, i + SIZE));
+  let done = 0;
+  let err = "";
+  await Promise.all(
+    batches.map(async (b) => {
       const ctx = all.filter((s) => s.idx < b[0].idx).slice(-3);
       try {
         const map = await translateBatch(video.title || "", b, ctx);
@@ -386,64 +476,137 @@ async function translateMissing(D: ReturnType<typeof db>, video: any) {
             // 단어가 거의 같을 때만 고친 영어로 바꿈 (시간이 어긋나지 않게)
             const same = fixed && fixed.toLowerCase().replace(/[^a-z']/g, "") === s.en.toLowerCase().replace(/[^a-z']/g, "");
             return {
-              video_id: video.id,
-              idx: s.idx,
-              start_sec: s.start_sec,
-              end_sec: s.end_sec,
+              ...s,
               en: same ? fixed : s.en,
               ko: String(r.ko).trim(),
               expressions: Array.isArray(r.expressions) ? r.expressions.slice(0, 2) : [],
             };
           });
-        failed += b.length - rows.length;
-        if (rows.length) await D.upsert("sentences", rows, "video_id,idx");
+        if (rows.length) await insertSentences(D, video.id, rows);
+        done += rows.length;
       } catch (e) {
-        failed += b.length;
-        lastErr = String((e as Error).message || e);
+        err = String((e as Error).message || e);
       }
-    }
-  };
-  await Promise.all([worker(), worker(), worker()]);
-  await D.patch(`videos?id=eq.${video.id}`, {
-    status: "ready",
-    error: failed ? `해석 ${failed}개를 못 만들었어요. ${lastErr}`.trim() : null,
-  });
+    })
+  );
+  return { left: todo.length - done, done, err };
 }
 
-async function processVideo(D: ReturnType<typeof db>, video: any) {
+// 한 번 호출에 한 단계씩만 하고(Supabase 함수 시간 제한 때문), 남은 일은 함수가 스스로 다시 불러서 이어 감
+//   start → (유튜브 자막 성공) translate / (실패) transcribe → translate → 완료
+async function step(D: DB, video: any, ctx: { token: string; apikey: string }) {
+  const p = video.progress || {};
+  const stage = p.stage || "start";
   try {
-    let sents: Sent[] = [];
-    let source = "captions";
-    let title = video.title || "";
-    try {
-      const cap = await fetchCaptions(video.youtube_id);
-      sents = toSentences(cap.words);
-      title = cap.title || title;
-    } catch (e) {
-      console.log("captions failed:", (e as Error).message);
-      source = "gemini";
-      sents = await sentencesFromVideo(video.youtube_id, title);
+    if (stage === "start") {
+      let title = video.title || "";
+      try {
+        const cap = await fetchCaptions(video.youtube_id);
+        const sents = toSentences(cap.words);
+        if (!sents.length) throw new Error("empty sentences");
+        title = cap.title || title;
+        await D.del(`sentences?video_id=eq.${video.id}`);
+        await insertSentences(D, video.id, sents);
+        await setVideo(D, video.id, { title, source: "captions", progress: { stage: "translate" } });
+      } catch (e) {
+        const why = String((e as Error).message || e);
+        console.log("captions failed:", why);
+        await D.del(`sentences?video_id=eq.${video.id}`);
+        await setVideo(D, video.id, { source: "gemini", progress: { stage: "transcribe", next: 0, variant: 0, captions_error: why.slice(0, 200) } });
+      }
+      return chain(ctx, video.id);
     }
-    if (!sents.length) throw new Error("영상에서 영어 문장을 찾지 못했어요.");
-    await D.patch(`videos?id=eq.${video.id}`, { title, source });
-    await D.del(`sentences?video_id=eq.${video.id}`);
-    for (let i = 0; i < sents.length; i += 200) {
-      await D.insert(
-        "sentences",
-        sents.slice(i, i + 200).map((s) => ({
-          video_id: video.id,
-          idx: s.idx,
-          start_sec: s.start_sec,
-          end_sec: s.end_sec,
-          en: s.en,
-          ko: s.ko ?? null,
-          expressions: s.expressions ?? [],
-        }))
-      );
+
+    if (stage === "transcribe") {
+      // 5분 구간 3개(15분)를 한 번에
+      const starts = [0, 1, 2].map((k) => (p.next || 0) + k * WINDOW);
+      let variant = p.variant || 0;
+      const results: (WindowResult | null)[] = [];
+      // 첫 구간으로 되는 옵션을 먼저 찾고, 나머지는 같은 옵션으로 동시에
+      results[0] = await transcribeWindow(video.youtube_id, video.title || "", starts[0], variant);
+      variant = results[0].variant;
+      if (!results[0].end) {
+        const rest = await Promise.all(starts.slice(1).map((s) => transcribeWindow(video.youtube_id, video.title || "", s, variant)));
+        results.push(...rest);
+      }
+      let ended = false;
+      for (let k = 0; k < results.length; k++) {
+        const r = results[k];
+        if (!r || r.end) {
+          ended = true;
+          break;
+        }
+        const winIdx = Math.round(starts[k] / WINDOW);
+        await insertSentences(D, video.id, r.rows.map((s, i) => ({ ...s, idx: winIdx * 10000 + i })));
+        if (!r.rows.length && starts[k] > 0) {
+          ended = true; // 영어가 더 없으면 끝으로 봄
+          break;
+        }
+      }
+      const next = (p.next || 0) + results.filter((r) => r && !r.end).length * WINDOW;
+      if (ended) {
+        await fixOverlaps(D, video.id);
+        await setVideo(D, video.id, { progress: { stage: "translate", heard_until: next } });
+      } else await setVideo(D, video.id, { progress: { ...p, stage: "transcribe", next, variant } });
+      return chain(ctx, video.id);
     }
-    await translateMissing(D, { ...video, title });
+
+    if (stage === "translate") {
+      const r = await translateSome(D, video);
+      if (r.left > 0 && r.done > 0) {
+        await setVideo(D, video.id, { progress: { ...p, stage: "translate" } });
+        return chain(ctx, video.id);
+      }
+      const any = await D.get(`sentences?video_id=eq.${video.id}&select=idx&limit=1`);
+      if (!any.length) throw new Error("영상에서 영어 문장을 찾지 못했어요.");
+      await setVideo(D, video.id, {
+        status: "ready",
+        progress: { stage: "done" },
+        error: r.left ? `해석 ${r.left}개를 못 만들었어요. ${r.err}`.trim() : null,
+      });
+      return;
+    }
   } catch (e) {
-    await D.patch(`videos?id=eq.${video.id}`, { status: "error", error: String((e as Error).message || e).slice(0, 500) }).catch(() => {});
+    await setVideo(D, video.id, { status: "error", error: String((e as Error).message || e).slice(0, 500) }).catch(() => {});
+  }
+}
+
+// 구간 경계에서 겹친 문장 정리 (끝 시간이 다음 문장 시작을 넘지 않게, 같은 문장 두 번 들어간 것 지우기)
+async function fixOverlaps(D: DB, videoId: string) {
+  const all: Sent[] = await D.get(`sentences?video_id=eq.${videoId}&select=idx,start_sec,end_sec,en,ko,expressions&order=idx`);
+  const changed: Sent[] = [];
+  const dup: number[] = [];
+  const norm = (s: string) => s.toLowerCase().replace(/[^a-z']/g, "");
+  for (let i = 0; i < all.length - 1; i++) {
+    const a = all[i];
+    const b = all[i + 1];
+    if (Math.abs(a.start_sec - b.start_sec) < 1.5 && norm(a.en) === norm(b.en)) {
+      dup.push(b.idx);
+      all.splice(i + 1, 1);
+      i--;
+      continue;
+    }
+    if (a.end_sec > b.start_sec) {
+      a.end_sec = Math.max(r2(a.start_sec + 0.3), b.start_sec);
+      changed.push(a);
+    }
+  }
+  if (dup.length) await D.del(`sentences?video_id=eq.${videoId}&idx=in.(${dup.join(",")})`);
+  if (changed.length) await insertSentences(D, videoId, changed);
+}
+
+// 다음 단계를 새 함수 호출로 넘김 (각 호출은 시간 제한 안에서 끝남)
+async function chain(ctx: { token: string; apikey: string }, videoId: string) {
+  try {
+    await fetch(`${SUPABASE_URL}/functions/v1/add-video`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${ctx.token}`, apikey: ctx.apikey },
+      body: JSON.stringify({ action: "continue", video_id: videoId }),
+      signal: AbortSignal.timeout(20000),
+    });
+  } catch (e) {
+    // 이어 가기에 실패해도 괜찮음: 앱을 열면 멈춘 걸 알아채고 다시 이어 감
+    console.log("chain failed:", (e as Error).message);
   }
 }
 
@@ -467,13 +630,22 @@ export async function handle(req: Request): Promise<Response> {
   if (ALLOWED_EMAIL && String(user.email || "").toLowerCase() !== ALLOWED_EMAIL) return json({ error: "허용되지 않은 계정이에요." }, 403);
 
   const D = db(token, apikey);
+  const ctx = { token, apikey };
   const body = await req.json().catch(() => ({}));
 
-  if (body.action === "translate") {
+  // 이어 가기 (함수 자신이 부르거나, 앱이 멈춘 걸 보고 부름)
+  if (body.action === "continue" || body.action === "translate") {
     const [video] = await D.get(`videos?id=eq.${encodeURIComponent(body.video_id)}&select=*`);
     if (!video) return json({ error: "영상을 찾지 못했어요." }, 404);
-    await D.patch(`videos?id=eq.${video.id}`, { status: "processing", error: null });
-    background(translateMissing(D, video).catch((e) => D.patch(`videos?id=eq.${video.id}`, { status: "error", error: String(e.message || e) })));
+    if (body.action === "translate") {
+      video.progress = { ...(video.progress || {}), stage: "translate" };
+      await setVideo(D, video.id, { status: "processing", error: null, progress: video.progress });
+    } else if (video.status === "error" && body.resume) {
+      // 실패한 곳부터 다시 (처음부터 다시 하지 않음)
+      await setVideo(D, video.id, { status: "processing", error: null });
+    } else if (video.status !== "processing") return json({ video_id: video.id, idle: true });
+    else await setVideo(D, video.id, {}); // "아직 일하는 중" 표시
+    background(step(D, video, ctx));
     return json({ video_id: video.id });
   }
 
@@ -483,12 +655,15 @@ export async function handle(req: Request): Promise<Response> {
   const [old] = await D.get(`videos?youtube_id=eq.${vid}&select=*`);
   if (old && old.status === "ready" && !body.force) return json({ video_id: old.id, existed: true });
   let video = old;
-  if (video) await D.patch(`videos?id=eq.${video.id}`, { status: "processing", error: null });
-  else {
+  const fresh = { status: "processing", error: null, progress: { stage: "start" } };
+  if (video) {
+    await setVideo(D, video.id, fresh);
+    video = { ...video, ...fresh };
+  } else {
     const title = await fetchTitle(vid);
-    [video] = await D.insert("videos", { youtube_id: vid, title, status: "processing" });
+    [video] = await D.insert("videos", { youtube_id: vid, title, ...fresh });
   }
-  background(processVideo(D, video));
+  background(step(D, video, ctx));
   return json({ video_id: video.id });
 }
 
