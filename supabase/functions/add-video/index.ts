@@ -1,7 +1,9 @@
 // 듣기 노트 Edge Function: add-video
 // - POST { url }                         → 유튜브 자막을 가져와 문장으로 나누고, Gemini로 해석·핵심 표현을 만들어 저장
 // - POST { action: "translate", video_id } → 해석이 빠진 문장만 다시 만들기
-// - POST { action: "continue", video_id }  → 멈춘 작업 이어 가기 (긴 영상은 여러 번 나눠서 처리)
+// - POST { action: "continue", video_id }  → 멈춘 작업 이어 가기
+// - POST { action: "part", video_id, from, to } → 이 구간(장면)만 해석 (자막이 없으면 이 구간만 받아 적기부터)
+//   영상을 넣을 땐 자막만 가져오고 Gemini는 안 씀. 해석은 공부할 장면을 열 때만 그 장면만 만들어서 무료 한도를 아낌
 //
 // 필요한 Secrets: GEMINI_API_KEY (필수), ALLOWED_EMAIL (권장), GEMINI_MODEL (선택)
 // 이 파일 하나만으로 동작해요 (외부 import 없음). 대시보드 편집기에 그대로 붙여넣어도 돼요.
@@ -355,8 +357,8 @@ const VIDEO_VARIANTS = [
 
 type WindowResult = { rows: Sent[]; end: boolean; variant: number };
 
-async function transcribeWindow(vid: string, title: string, from: number, variantStart: number): Promise<WindowResult> {
-  const to = from + WINDOW;
+async function transcribeWindow(vid: string, title: string, from: number, variantStart: number, len = WINDOW): Promise<WindowResult> {
+  const to = from + len;
   const prompt = `이 클립은 유튜브 영상${title ? ` "${title}"` : ""}의 ${from}초~${to}초 부분이에요.
 클립에서 사람이 말하는 영어를 빠짐없이 문장 단위로 받아 적어 주세요. 노래 가사·효과음은 빼요.
 - start, end: 그 문장을 말하기 시작하고 끝나는 시간. 클립 시작을 0으로 한 "분:초.소수" 형식 (예: "1:05.3"). 최대한 정확하게.
@@ -492,6 +494,70 @@ async function translateSome(D: DB, video: any): Promise<{ left: number; done: n
   return { left: todo.length - done, done, err };
 }
 
+// 문장 몇 개만 해석해서 저장 (40개씩, 최대 maxBatches개 동시)
+async function translateRows(D: DB, video: any, todo: Sent[], ctxBefore: Sent[], maxBatches = 2): Promise<{ done: number; err: string; status: number }> {
+  const SIZE = 40;
+  const batches: Sent[][] = [];
+  for (let i = 0; i < Math.min(todo.length, SIZE * maxBatches); i += SIZE) batches.push(todo.slice(i, i + SIZE));
+  let done = 0;
+  let err = "";
+  let status = 0;
+  await Promise.all(
+    batches.map(async (b, k) => {
+      const ctx = k === 0 ? ctxBefore : todo.slice(Math.max(0, k * SIZE - 3), k * SIZE);
+      try {
+        const map = await translateBatch(video.title || "", b, ctx);
+        const rows = b
+          .filter((s) => map.has(s.idx))
+          .map((s) => {
+            const r = map.get(s.idx);
+            const fixed = String(r.en || "").trim();
+            const same = fixed && fixed.toLowerCase().replace(/[^a-z']/g, "") === s.en.toLowerCase().replace(/[^a-z']/g, "");
+            return { ...s, en: same ? fixed : s.en, ko: String(r.ko).trim(), expressions: Array.isArray(r.expressions) ? r.expressions.slice(0, 2) : [] };
+          });
+        if (rows.length) await insertSentences(D, video.id, rows);
+        done += rows.length;
+      } catch (e) {
+        err = String((e as Error).message || e);
+        status = (e as any).status || 0;
+      }
+    })
+  );
+  return { done, err, status };
+}
+
+// 한 장면(from~to초)만: 자막이 없던 영상이면 그 구간을 먼저 받아 적고, 해석이 빠진 문장을 해석
+async function doPart(D: DB, video: any, from: number, to: number) {
+  const p = video.progress || {};
+  if (video.source === "gemini" && !(p.heard || []).includes(from)) {
+    const r = await transcribeWindow(video.youtube_id, video.title || "", from, p.variant || 0, to - from);
+    if (!r.end && r.rows.length) {
+      await insertSentences(D, video.id, r.rows.map((s, i) => ({ ...s, idx: Math.round(from) * 1000 + i })));
+    }
+    const [v2] = await D.get(`videos?id=eq.${video.id}&select=progress`);
+    const p2 = (v2 && v2.progress) || {};
+    const next: any = { ...p2, heard: [...new Set([...(p2.heard || []), from])], variant: r.variant };
+    if (r.end || (!r.rows.length && from > 0)) next.end_at = Math.min(p2.end_at ?? from, from);
+    await setVideo(D, video.id, { progress: next });
+    if (r.end) return { left: 0, done: 0, end: true };
+  }
+  const rows: Sent[] = await D.get(
+    `sentences?video_id=eq.${video.id}&start_sec=gte.${from - 0.01}&start_sec=lt.${to}&select=idx,start_sec,end_sec,en,ko,expressions&order=idx`
+  );
+  const todo = rows.filter((s) => !s.ko);
+  if (!todo.length) return { left: 0, done: 0 };
+  const before: Sent[] = from > 0
+    ? (await D.get(`sentences?video_id=eq.${video.id}&start_sec=lt.${from}&select=idx,start_sec,end_sec,en&order=idx.desc&limit=3`)).reverse()
+    : [];
+  const r = await translateRows(D, video, todo, before);
+  if (!r.done && r.err) {
+    const e: any = new Error(r.status === 429 ? "Gemini 무료 사용량을 잠깐 다 썼어요. 1분쯤 뒤에 다시 눌러 주세요." : r.err);
+    e.status = r.status;
+    throw e;
+  }
+  return { left: todo.length - r.done, done: r.done };
+}
+
 // 한 번 호출에 한 단계씩만 하고(Supabase 함수 시간 제한 때문), 남은 일은 함수가 스스로 다시 불러서 이어 감
 //   start → (유튜브 자막 성공) translate / (실패) transcribe → translate → 완료
 async function step(D: DB, video: any, ctx: { token: string; apikey: string }) {
@@ -507,14 +573,16 @@ async function step(D: DB, video: any, ctx: { token: string; apikey: string }) {
         title = cap.title || title;
         await D.del(`sentences?video_id=eq.${video.id}`);
         await insertSentences(D, video.id, sents);
-        await setVideo(D, video.id, { title, source: "captions", progress: { stage: "translate" } });
+        // 해석은 아직 안 만듦: 장면을 열 때 그 장면만 (action: "part")
+        await setVideo(D, video.id, { title, source: "captions", status: "ready", progress: { stage: "done" } });
       } catch (e) {
         const why = String((e as Error).message || e);
         console.log("captions failed:", why);
         await D.del(`sentences?video_id=eq.${video.id}`);
-        await setVideo(D, video.id, { source: "gemini", progress: { stage: "transcribe", next: 0, variant: 0, captions_error: why.slice(0, 200) } });
+        // 자막이 없으면: 장면을 열 때 그 구간만 Gemini가 듣고 받아 적음
+        await setVideo(D, video.id, { source: "gemini", status: "ready", progress: { stage: "done", heard: [], variant: 0, captions_error: why.slice(0, 200) } });
       }
-      return chain(ctx, video.id);
+      return;
     }
 
     if (stage === "transcribe") {
@@ -632,6 +700,21 @@ export async function handle(req: Request): Promise<Response> {
   const D = db(token, apikey);
   const ctx = { token, apikey };
   const body = await req.json().catch(() => ({}));
+
+  // 한 장면만 해석 (앱이 장면을 열 때 부름)
+  if (body.action === "part") {
+    const [video] = await D.get(`videos?id=eq.${encodeURIComponent(body.video_id)}&select=*`);
+    if (!video) return json({ error: "영상을 찾지 못했어요." }, 404);
+    const from = Math.max(0, Math.floor(Number(body.from) || 0));
+    const to = Math.min(from + 600, Math.max(from + 1, Math.ceil(Number(body.to) || from + 180)));
+    try {
+      return json(await doPart(D, video, from, to));
+    } catch (e) {
+      const st = (e as any).status;
+      const msg = st === 429 ? "Gemini 무료 사용량을 잠깐 다 썼어요. 1분쯤 뒤에 다시 눌러 주세요." : String((e as Error).message || e);
+      return json({ error: msg.slice(0, 300) }, 500);
+    }
+  }
 
   // 이어 가기 (함수 자신이 부르거나, 앱이 멈춘 걸 보고 부름)
   if (body.action === "continue" || body.action === "translate") {
