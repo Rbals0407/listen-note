@@ -638,7 +638,7 @@ function syncCtrl() {
   document.querySelectorAll('.rate').forEach((b) => b.classList.toggle('on', +b.dataset.r === rate));
 }
 
-// ---------- 유튜브 플레이어 (youtube-nocookie.com) ----------
+// ---------- 유튜브 플레이어 (youtube.com: 프리미엄 로그인이 이어져서 광고가 안 나오게) ----------
 let player = null;
 let ready = false;
 let loadedVid = null;
@@ -646,7 +646,7 @@ let everPlayed = false;
 
 window.onYouTubeIframeAPIReady = () => {
   player = new YT.Player('player', {
-    host: 'https://www.youtube-nocookie.com',
+    host: 'https://www.youtube.com',
     width: '100%',
     height: '100%',
     playerVars: { playsinline: 1, rel: 0, iv_load_policy: 3, modestbranding: 1, cc_load_policy: 0, fs: 0 },
