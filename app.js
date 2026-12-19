@@ -223,8 +223,10 @@ const saveProg = () => local.set('ln.prog', prog);
 let scenes = [];
 let scIdx = 0; // 지금 장면
 let pos = 0; // 장면 안에서 몇 번째 문장
-let step = 0; // 0 듣기 전 · 1 들음 · 2 해석 봄 · 3 혼자 말하기
+let step = 0; // 0 듣기 전 · 1 가리고 들음 · 2 영어 봄 · 3 해석 봄 · 4 혼자 말하기
 let watching = false; // 장면 통째로 보기
+let watchEn = false; // 통째로 볼 때 영어 보이기
+let introDone = false; // 처음 통째로 보기를 했는지
 let stopAt = null; // 여기서 멈춤 (한 문장만 틀 때)
 let onStop = null;
 let shadowKey = '';
@@ -254,6 +256,8 @@ async function openVideo(id) {
     shadowKey = key;
     stopClip();
     watching = false;
+    watchEn = false;
+    introDone = false;
     step = 0;
     if (r.sc != null) {
       scIdx = +r.sc;
@@ -298,7 +302,7 @@ async function loadSentences() {
     $('vTitle').textContent = v.title || '';
   }
   if (!error) sents = rows || [];
-  if (route().sc != null && (step === 3 || watching) && scenes.length) return; // 말하는 중엔 화면을 다시 그리지 않음
+  if (route().sc != null && (step === 4 || watching) && scenes.length) return; // 말하는 중엔 화면을 다시 그리지 않음
   renderStudy();
 }
 
@@ -415,7 +419,7 @@ async function ensurePart(k) {
   partTries[key] = (partTries[key] || 0) + 1;
   if (partTries[key] > 3) return; // 같은 장면을 계속 부르지 않게
   partBusy.add(key);
-  if (scIdx === k && route().sc != null) setTimeout(() => cur && !watching && step !== 3 && renderStudy(), 0);
+  if (scIdx === k && route().sc != null) setTimeout(() => cur && !watching && step !== 4 && renderStudy(), 0);
   const vid = cur.id;
   const [from, to] = sceneRange(k);
   try {
@@ -478,17 +482,18 @@ function renderScenes() {
     })
     .join('');
   view(`${statusBox()}
-    ${scenes.length ? `<p class="meta">장면을 골라요. 해석은 연 장면만 그때 만들어요. 한 문장씩 듣기, 해석 보기, 따라 하기 순서로 가요.</p><ol class="scenes">${items}</ol>
+    ${scenes.length ? `<p class="meta">장면을 골라요. 해석은 연 장면만 그때 만들어요. 통째로 보고, 한 문장씩 따라 하고, 다시 통째로 봐요.</p><ol class="scenes">${items}</ol>
     <p class="note"><button class="link" data-a="all">전체 문장 한 번에 보기</button></p>` : ''}`);
 }
 
 const STEP_HINT = [
-  '먼저 들어 봐요. 해석은 아직 가려져 있어요.',
-  '무슨 말인지 먼저 생각해 보고 해석을 봐요.',
+  '귀로만 먼저 들어요. 영어도 해석도 가려져 있어요.',
+  '뭐라고 했는지 떠올려 봐요. 안 들리면 다시 듣기.',
+  '영어를 보고 무슨 뜻일지 생각해 봐요.',
   '이제 따라 하기. 소리를 들으면서 겹쳐서 같이 말해요.',
   '이제 혼자 한 번 말해요. 다 했으면 다음 문장.',
 ];
-const STEP_BTN = ['듣기', '해석 보기', '따라 하기', '다음 문장'];
+const STEP_BTN = ['듣기', '영어 보기', '해석 보기', '따라 하기', '다음 문장'];
 
 function renderShadow() {
   const c = scenes[scIdx];
@@ -513,18 +518,29 @@ function renderShadow() {
     <div class="bar"><i style="width:${(Math.min(pos, n) / n) * 100}%"></i></div>`;
   if (watching) {
     view(`<div class="shad">${top}
-      <p class="step">장면 ${scIdx + 1} 통째로 보는 중. 이번엔 멈추지 않아요.</p>
-      <div id="wLine" class="say"></div>
-      <div class="acts one"><button data-a="wStop">그만 보기</button></div></div>`);
+      <p class="step">${pos >= n ? '다시 통째로 보는 중. 처음보다 얼마나 더 들리는지 봐요.' : '통째로 보는 중. 다 안 들려도 괜찮아요. 무슨 상황인지만 봐요.'}</p>
+      <div id="wLine" class="say"${watchEn ? '' : ' hidden'}></div>
+      <div class="acts two"><button data-a="wEn">${watchEn ? '영어 가리기' : '영어 보기'}</button>
+      <button data-a="wStop">${pos >= n ? '그만 보기' : '한 문장씩 하기'}</button></div></div>`);
+    return;
+  }
+  if (pos === 0 && step === 0 && !introDone) {
+    view(`<div class="shad">${top}
+      <h1>먼저 통째로 보기</h1>
+      <p class="meta">장면을 멈추지 않고 한 번 봐요. 그다음 ${n}문장을 하나씩 따라 하고, 마지막에 다시 한 번 통째로 봐요.</p>
+      <div class="acts col">
+        <button class="main" data-a="watch">장면 통째로 보기</button>
+        <button data-a="skipIntro">건너뛰고 한 문장씩 하기</button>
+      </div></div>`);
     return;
   }
   if (pos >= n) {
     const next = scenes[scIdx + 1];
     view(`<div class="shad done">${top}
       <h1>장면 ${scIdx + 1} 끝</h1>
-      <p class="meta">문장 ${n}개를 다 따라 했어요. 마지막으로 장면을 멈추지 않고 한 번 봐요.</p>
+      <p class="meta">문장 ${n}개를 다 따라 했어요. 이제 다시 통째로 보면서 얼마나 더 들리는지 봐요.</p>
       <div class="acts col">
-        <button class="main" data-a="watch">장면 통째로 보기</button>
+        <button class="main" data-a="watch">다시 통째로 보기</button>
         ${next ? `<button data-a="nextScene">다음 장면 (장면 ${scIdx + 2})</button>` : '<p class="meta">이 영상의 마지막 장면이에요.</p>'}
         <button data-a="again">이 장면 처음부터 다시</button>
         <button data-a="toScenes">장면 목록</button>
@@ -540,15 +556,21 @@ function renderShadow() {
   view(`<div class="shad">${top}
     ${ps.err && !s.ko ? `<div class="box bad">${esc(ps.err)}<br><button data-a="partRetry">다시 해 보기</button></div>` : ''}
     <p class="step">${STEP_HINT[step]}</p>
-    <div class="say">${esc(s.en)}</div>
-    <div class="kobox${step >= 2 ? '' : ' veil'}" data-a="${step >= 2 ? '' : 'peek'}">${ko}</div>
-    ${step === 3 ? `<div class="timer"><i style="animation-duration:${dur}s"></i></div>` : ''}
+    <div class="say${step >= 2 ? '' : ' hidden'}"${step >= 2 ? '' : ' aria-label="가려진 영어 문장"'}>${esc(s.en)}</div>
+    <div class="kobox${step >= 3 ? '' : ' veil'}">${ko}</div>
+    ${step === 4 ? `<div class="timer"><i style="animation-duration:${dur}s"></i></div>` : ''}
     <button class="main wide" data-a="sMain">${STEP_BTN[step]}</button>
     <div class="acts">
       <button data-a="sPrev" ${pos === 0 ? 'disabled' : ''}>이전</button>
       <button data-a="sAgain">다시 듣기</button>
       <button data-a="slow" class="${rate < 1 ? 'on' : ''}">느리게</button>
     </div></div>`);
+}
+
+function endWatch() {
+  watching = false;
+  introDone = true;
+  renderStudy();
 }
 
 function curSent() {
@@ -572,12 +594,12 @@ function shadowMain() {
     step = 1;
     renderShadow();
     playClip(s.start_sec, s.end_sec);
-  } else if (step === 1) {
-    step = 2;
+  } else if (step === 1 || step === 2) {
+    step++;
     renderShadow();
-  } else if (step === 2) {
+  } else if (step === 3) {
     playClip(s.start_sec, s.end_sec, () => {
-      step = 3;
+      step = 4;
       renderShadow();
     });
   } else {
@@ -837,8 +859,9 @@ document.addEventListener('click', async (e) => {
     location.hash = `v=${cur.id}&sc=${sc.dataset.sc}`;
     return;
   }
-  if (route().sc != null && e.target.closest('.shad .veil')) {
-    step = Math.max(step, 2);
+  // 가려진 곳을 누르면 한 단계씩 열림 (영어 → 해석)
+  if (route().sc != null && e.target.closest('.shad .veil, .shad .say.hidden')) {
+    step = step < 2 ? 2 : 3;
     renderShadow();
     return;
   }
@@ -876,10 +899,11 @@ document.addEventListener('click', async (e) => {
   else if (a === 'sAgain') {
     const s = curSent();
     if (s) {
-      if (step === 0) step = 1;
-      if (step === 3) step = 2;
-      renderShadow();
-      playClip(s.start_sec, s.end_sec, step === 2 ? () => { step = 3; renderShadow(); } : null);
+      if (step === 0) {
+        step = 1;
+        renderShadow();
+      }
+      playClip(s.start_sec, s.end_sec);
     }
   } else if (a === 'sPrev') {
     if (pos > 0) {
@@ -899,24 +923,29 @@ document.addEventListener('click', async (e) => {
       /* 무시 */
     }
     syncCtrl();
-    if (step !== 3) renderShadow();
+    if (step !== 4) renderShadow();
     else b.classList.toggle('on', rate < 1);
   } else if (a === 'watch') {
     const c = scenes[scIdx];
     watching = true;
+    watchEn = false;
     renderShadow();
-    playClip(c.s, c.e, () => {
-      watching = false;
-      renderShadow();
-    });
+    playClip(c.s, c.e, endWatch);
   } else if (a === 'wStop') {
-    watching = false;
     stopClip();
-    renderShadow();
+    endWatch();
+  } else if (a === 'wEn') {
+    watchEn = !watchEn;
+    $('wLine').hidden = !watchEn;
+    b.textContent = watchEn ? '영어 가리기' : '영어 보기';
+  } else if (a === 'skipIntro') {
+    introDone = true;
+    shadowMain();
   } else if (a === 'nextScene' && cur) location.hash = `v=${cur.id}&sc=${scIdx + 1}`;
   else if (a === 'again') {
     pos = 0;
     step = 0;
+    introDone = false;
     savePos();
     renderShadow();
   }

@@ -228,3 +228,6 @@ button.wide { width: 100%; min-height: 56px; font-size: 18px; margin-top: 6px; }
 .acts button { min-height: 46px; font-size: 15px; }
 .acts button.on { background: var(--btn); color: var(--btn-ink); border-color: var(--btn); }
 .shad.done h1 { margin-top: 12px; }
+.acts.two { grid-template-columns: 1fr 1fr; }
+.say[hidden] { display: none; }
+.shad .say.hidden { cursor: pointer; }
