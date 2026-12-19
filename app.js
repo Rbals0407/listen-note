@@ -103,7 +103,7 @@ function renderLogin(msg) {
 
 // ---------- 3) 영상 목록 ----------
 let videos = [];
-const STATUS = { processing: '만드는 중…', ready: '', error: '실패 · 눌러서 다시 시도' };
+const STATUS = { processing: '자막 가져오는 중…', ready: '', error: '실패 · 눌러서 다시 시도' };
 
 function libProg(id) {
   const p = prog[id];
@@ -319,7 +319,7 @@ function statusBox() {
       kicked.add(v.id);
       callFn({ action: 'continue', video_id: v.id }).catch(() => {});
     }
-    let msg = '자막을 가져오는 중…';
+    let msg = '영어 자막을 가져오는 중… (보통 몇 초면 끝나요)';
     if (p.stage === 'transcribe') {
       msg = `유튜브 자막을 못 가져와서 Gemini가 영상을 듣고 받아 적는 중… ${fmt(p.next || 0)}까지 했어요`;
     } else if (p.stage === 'translate' || total) {
@@ -333,8 +333,7 @@ function statusBox() {
     return `<div class="box bad">${esc(v.error || '실패했어요.')}<br><button data-a="resume">멈춘 곳부터 다시</button> <button data-a="retry">처음부터 다시</button></div>`;
   }
   let h = '';
-  if (total && done < total) h += `<div class="box">해석이 ${total - done}개 비어 있어요. <button data-a="fill">남은 해석 만들기</button></div>`;
-  if (v.source === 'gemini') h += `<p class="note">유튜브 자막을 못 가져와서 Gemini가 영상을 듣고 만든 문장이에요. 시간이 조금 어긋날 수 있어요.</p>`;
+  if (v.source === 'gemini') h += `<p class="note">이 영상은 유튜브 자막이 없어서, 장면을 열면 Gemini가 그 장면만 듣고 받아 적어요. 시간이 조금 어긋날 수 있어요.</p>`;
   return h;
 }
 
@@ -354,9 +353,95 @@ function sentHtml(s) {
   </li>`;
 }
 
+// 자막이 없던 영상: 영상 길이를 3분씩 나눈 게 장면 (그 장면을 열 때 받아 적음)
+const GWIN = 180;
+let durTimer = null;
+function videoDur() {
+  const m = local.get('ln.dur', {});
+  if (m[cur.youtube_id]) return m[cur.youtube_id];
+  try {
+    const d = ready && loadedVid === cur.youtube_id ? player.getDuration() : 0;
+    if (d > 0) {
+      m[cur.youtube_id] = d;
+      local.set('ln.dur', m);
+      return d;
+    }
+  } catch (e) {
+    /* 아직 모름 */
+  }
+  return 0;
+}
+function windowScenes() {
+  const dur = videoDur();
+  const endAt = (cur.progress || {}).end_at;
+  const out = [];
+  if (!dur) {
+    clearTimeout(durTimer);
+    durTimer = setTimeout(() => cur && renderStudy(), 1000);
+    return out;
+  }
+  for (let s0 = 0; s0 < dur; s0 += GWIN) {
+    if (endAt != null && s0 >= endAt) break;
+    const e0 = Math.min(s0 + GWIN, dur);
+    let a = sents.findIndex((x) => x.start_sec >= s0 - 0.01);
+    if (a < 0) a = sents.length;
+    let b = sents.findIndex((x) => x.start_sec >= e0);
+    if (b < 0) b = sents.length;
+    out.push({ a, b, s: s0, e: e0, win: true });
+  }
+  return out;
+}
+// 장면을 서버에 보낼 때 쓰는 구간 (다음 장면 시작 전까지)
+function sceneRange(k) {
+  const c = scenes[k];
+  if (c.win) return [c.s, c.e];
+  const nx = scenes[k + 1];
+  return [Math.floor(c.s), Math.ceil(nx ? nx.s : c.e + 5)];
+}
+const sceneReady = (c) => c.b > c.a && sents.slice(c.a, c.b).every((x) => x.ko);
+
+// 장면 하나만 해석 만들기 (열 때, 그리고 끝나 갈 때 다음 장면 미리)
+const partBusy = new Set();
+const partErr = {};
+const partTries = {};
+async function ensurePart(k) {
+  if (!cur || !scenes[k]) return;
+  const c = scenes[k];
+  const heard = (cur.progress || {}).heard || [];
+  const needHear = c.win && !heard.includes(c.s);
+  if (!needHear && sceneReady(c)) return;
+  const key = `${cur.id}|${k}`;
+  if (partBusy.has(key) || partErr[key]) return; // 실패하면 자동으로 다시 안 함 (버튼으로)
+  partTries[key] = (partTries[key] || 0) + 1;
+  if (partTries[key] > 3) return; // 같은 장면을 계속 부르지 않게
+  partBusy.add(key);
+  if (scIdx === k && route().sc != null) setTimeout(() => cur && !watching && step !== 3 && renderStudy(), 0);
+  const vid = cur.id;
+  const [from, to] = sceneRange(k);
+  try {
+    for (let n = 0; n < 6; n++) {
+      const r = await callFn({ action: 'part', video_id: vid, from, to });
+      if (!cur || cur.id !== vid) break;
+      if (!r.left || !r.done) break;
+    }
+  } catch (e) {
+    partErr[key] = e.message;
+  } finally {
+    partBusy.delete(key);
+  }
+  if (cur && cur.id === vid) {
+    await loadSentences();
+    if (partErr[key]) renderStudy();
+  }
+}
+function partState(k) {
+  const key = `${cur.id}|${k}`;
+  return { busy: partBusy.has(key), err: partErr[key] };
+}
+
 function renderStudy() {
   if (!cur) return;
-  scenes = makeScenes(sents);
+  scenes = cur.source === 'gemini' ? windowScenes() : makeScenes(sents);
   const p = vp(cur.id);
   if (p.n !== scenes.length && cur.status === 'ready') {
     p.n = scenes.length;
@@ -375,16 +460,25 @@ function renderScenes() {
     .map((c, k) => {
       const n = c.b - c.a;
       const at = Math.min(p.at[k] || 0, n);
-      const state = p.done.includes(k) ? '끝냄' : at ? `${at} / ${n} 문장` : `${n} 문장`;
+      const ps = partState(k);
+      const state = p.done.includes(k)
+        ? '끝냄'
+        : ps.busy
+          ? '해석 만드는 중'
+          : !n
+            ? '열면 만들어요'
+            : at
+              ? `${at} / ${n} 문장`
+              : `${n} 문장${sceneReady(c) ? '' : ' · 열면 해석해요'}`;
       return `<li><button class="scene${k === p.last ? ' last' : ''}" data-sc="${k}">
         <span class="t">${fmt(c.s)}</span>
         <span class="sc-body"><b>장면 ${k + 1}</b><span class="meta">${state}${k === p.last ? ' · 마지막으로 한 곳' : ''}</span>
-        <span class="first">${esc(sents[c.a].en)}</span></span>
+        <span class="first">${esc(n ? sents[c.a].en : `${fmt(c.s)} ~ ${fmt(c.e)}`)}</span></span>
       </button></li>`;
     })
     .join('');
   view(`${statusBox()}
-    ${scenes.length ? `<p class="meta">장면을 골라요. 한 문장씩 듣기, 해석 보기, 따라 하기 순서로 가요.</p><ol class="scenes">${items}</ol>
+    ${scenes.length ? `<p class="meta">장면을 골라요. 해석은 연 장면만 그때 만들어요. 한 문장씩 듣기, 해석 보기, 따라 하기 순서로 가요.</p><ol class="scenes">${items}</ol>
     <p class="note"><button class="link" data-a="all">전체 문장 한 번에 보기</button></p>` : ''}`);
 }
 
@@ -399,6 +493,22 @@ const STEP_BTN = ['듣기', '해석 보기', '따라 하기', '다음 문장'];
 function renderShadow() {
   const c = scenes[scIdx];
   const n = c.b - c.a;
+  ensurePart(scIdx);
+  if (n && pos >= n - 5) ensurePart(scIdx + 1); // 끝나 가면 다음 장면 미리
+  const ps = partState(scIdx);
+  if (!n) {
+    view(`<div class="shad">
+      <div class="sh-top"><span>장면 ${scIdx + 1} / ${scenes.length}</span><span>${fmt(c.s)} ~ ${fmt(c.e)}</span></div>
+      ${
+        ps.err
+          ? `<div class="box bad">${esc(ps.err)}<br><button data-a="partRetry">다시 해 보기</button></div>`
+          : ps.busy || (c.win && !((cur.progress || {}).heard || []).includes(c.s))
+            ? `<p class="step">이 장면 문장과 해석을 만드는 중이에요. 1분쯤 걸려요.</p>`
+            : `<p class="step">이 장면엔 영어 대사가 없어요.</p>`
+      }
+      <div class="acts col"><button data-a="toScenes">장면 목록</button></div></div>`);
+    return;
+  }
   const top = `<div class="sh-top"><span>장면 ${scIdx + 1} / ${scenes.length}</span><span>${Math.min(pos + 1, n)} / ${n}</span></div>
     <div class="bar"><i style="width:${(Math.min(pos, n) / n) * 100}%"></i></div>`;
   if (watching) {
@@ -425,9 +535,10 @@ function renderShadow() {
   const ex = (s.expressions || []).map((x) => `<li><span class="mark">${esc(x.phrase)}</span> ${esc(x.meaning)}</li>`).join('');
   const ko = s.ko
     ? `<div class="ko big">${esc(s.ko)}</div>${ex ? `<ul class="ex">${ex}</ul>` : ''}`
-    : `<div class="ko wait">해석 만드는 중</div>`;
+    : `<div class="ko wait">${ps.err ? '해석을 아직 못 만들었어요' : '해석 만드는 중… 잠깐만요'}</div>`;
   const dur = Math.max(1.5, (s.end_sec - s.start_sec) * 1.4 + 1);
   view(`<div class="shad">${top}
+    ${ps.err && !s.ko ? `<div class="box bad">${esc(ps.err)}<br><button data-a="partRetry">다시 해 보기</button></div>` : ''}
     <p class="step">${STEP_HINT[step]}</p>
     <div class="say">${esc(s.en)}</div>
     <div class="kobox${step >= 2 ? '' : ' veil'}" data-a="${step >= 2 ? '' : 'peek'}">${ko}</div>
@@ -757,6 +868,11 @@ document.addEventListener('click', async (e) => {
   else if (a === 'all' && cur) location.hash = `v=${cur.id}&all=1`;
   else if (a === 'toScenes' && cur) location.hash = `v=${cur.id}`;
   else if (a === 'sMain') shadowMain();
+  else if (a === 'partRetry') {
+    delete partErr[`${cur.id}|${scIdx}`];
+    delete partTries[`${cur.id}|${scIdx}`];
+    renderShadow();
+  }
   else if (a === 'sAgain') {
     const s = curSent();
     if (s) {
