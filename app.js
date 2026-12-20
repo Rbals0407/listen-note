@@ -115,7 +115,8 @@ async function loadLibrary() {
   const { data, error } = await sb.from('videos').select('*').order('created_at', { ascending: false });
   if (error) return view(`<div class="err">목록을 못 불러왔어요: ${esc(error.message)}</div>`);
   videos = data || [];
-  if (route().v) return;
+  const r = route();
+  if (r.v || r.w || r.q) return;
   renderLibrary();
 }
 
@@ -133,6 +134,7 @@ function renderLibrary(msg, busy) {
     .join('');
   view(`
     <h1>듣기 노트</h1>
+    <button class="words" data-a="words"><b>내 표현</b><span class="meta">${cardLine()}</span></button>
     <form id="addForm" class="add">
       <input id="url" type="url" inputmode="url" placeholder="유튜브 링크 붙여넣기" autocomplete="off" autocapitalize="off" ${busy ? 'disabled' : ''}>
       <button type="button" data-a="paste" ${busy ? 'disabled' : ''}>붙여넣기</button>
@@ -144,10 +146,10 @@ function renderLibrary(msg, busy) {
   `);
 }
 
-async function callFn(body) {
+async function callFn(body, fn = 'add-video') {
   const { data } = await sb.auth.getSession();
   const token = data?.session?.access_token;
-  const r = await fetch(`${cfg.url.replace(/\/$/, '')}/functions/v1/add-video`, {
+  const r = await fetch(`${cfg.url.replace(/\/$/, '')}/functions/v1/${fn}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}`, apikey: cfg.key },
     body: JSON.stringify(body),
@@ -370,9 +372,7 @@ function statusBox() {
 }
 
 function sentHtml(s) {
-  const ex = (s.expressions || [])
-    .map((x) => `<li><span class="mark">${esc(x.phrase)}</span> ${esc(x.meaning)}</li>`)
-    .join('');
+  const ex = exHtml(s);
   const hidden = hideKo && !revealed.has(s.idx);
   return `<li class="s${s.idx === activeIdx ? ' on' : ''}${s.idx === repeatIdx ? ' rep' : ''}" data-i="${s.idx}">
     <span class="t">${fmt(s.start_sec)}</span>
@@ -576,7 +576,7 @@ function renderShadow() {
     return;
   }
   const s = sents[c.a + pos];
-  const ex = (s.expressions || []).map((x) => `<li><span class="mark">${esc(x.phrase)}</span> ${esc(x.meaning)}</li>`).join('');
+  const ex = exHtml(s, true);
   const ko = s.ko
     ? `<div class="ko big">${esc(s.ko)}</div>${ex ? `<ul class="ex">${ex}</ul>` : ''}`
     : `<div class="ko wait">${ps.err ? '해석을 아직 못 만들었어요' : '해석 만드는 중… 잠깐만요'}</div>`;
@@ -814,6 +814,240 @@ setInterval(() => {
   if (cur && cur.status === 'processing' && !document.hidden && route().v) loadSentences();
 }, 30000);
 
+// ---------- 외울 표현 (저장 → 알림 문제 → 알았어/몰랐어) ----------
+let cards = null; // null이면 아직 못 불러옴
+let cardErr = false;
+const GAP = [1, 3, 7, 14]; // 맞힌 횟수별로 며칠 뒤에 다시 물어볼지 (4번 맞히면 외운 표현)
+const TIMES = '아침 8시, 오후 4시 반, 밤 10시';
+const TZ = Intl.DateTimeFormat().resolvedOptions().timeZone || 'Asia/Seoul'; // 이 기기가 있는 곳의 시간대
+const kday = (plus = 0) => {
+  const d = new Date();
+  d.setDate(d.getDate() + plus);
+  return ymd(d);
+};
+const dueCards = () => (cards || []).filter((c) => !c.done && c.due <= kday());
+
+async function loadCards() {
+  const { data, error } = await sb.from('cards').select('*').order('created_at', { ascending: false }).limit(2000);
+  cardErr = !!error;
+  if (!error) cards = data || [];
+}
+function cardLine() {
+  if (!cards) return '';
+  if (!cards.length) return '저장한 표현이 여기 모여요';
+  const d = dueCards().length;
+  return d ? `오늘 복습 ${d}개` : `${cards.length}개 · 오늘 복습 끝`;
+}
+
+const findCard = (en, ko) => (cards || []).find((c) => c.en === en && c.ko === ko);
+// k: 표현 번호, 'all'이면 문장 전체
+function pickExpr(s, k) {
+  if (k === 'all') return { en: s.en, ko: s.ko };
+  const x = (s.expressions || [])[+k];
+  return x ? { en: x.phrase, ko: x.meaning } : null;
+}
+function saveBtn(s, k) {
+  const x = pickExpr(s, k);
+  const on = x && findCard(x.en, x.ko);
+  return `<button class="save${on ? ' on' : ''}" data-save="${s.idx}" data-k="${k}">${on ? '저장됨' : k === 'all' ? '문장 저장' : '저장'}</button>`;
+}
+function exHtml(s, whole) {
+  const li = (s.expressions || []).map(
+    (x, k) => `<li><span><span class="mark">${esc(x.phrase)}</span> ${esc(x.meaning)}</span>${saveBtn(s, k)}</li>`
+  );
+  if (whole && s.ko) li.push(`<li><span class="meta">이 문장 통째로</span>${saveBtn(s, 'all')}</li>`);
+  return li.join('');
+}
+async function toggleSave(b) {
+  const s = sents.find((x) => x.idx === +b.dataset.save);
+  const x = s && pickExpr(s, b.dataset.k);
+  if (!x || !cur) return;
+  b.disabled = true;
+  const old = findCard(x.en, x.ko);
+  const { data, error } = old
+    ? await sb.from('cards').delete().eq('id', old.id)
+    : await sb
+        .from('cards')
+        .insert({ en: x.en, ko: x.ko, video_id: cur.id, idx: s.idx, sent_en: s.en, sent_ko: s.ko, due: kday() })
+        .select()
+        .maybeSingle();
+  b.disabled = false;
+  if (error && error.code !== '23505') return alert('저장을 못 했어요. 인터넷을 확인하고 다시 눌러 주세요.');
+  if (old) cards = cards.filter((c) => c !== old);
+  else if (data) cards = [data, ...(cards || [])];
+  else await loadCards();
+  const on = !!findCard(x.en, x.ko);
+  b.classList.toggle('on', on);
+  b.textContent = on ? '저장됨' : b.dataset.k === 'all' ? '문장 저장' : '저장';
+}
+
+// --- 내 표현 목록 ---
+async function renderWords() {
+  showStage(false);
+  header();
+  const back = `<button class="link" data-a="home">← 영상 목록</button>`;
+  if (!cards) {
+    return view(`${back}<h1>내 표현</h1>${
+      cardErr ? `<div class="err">표현을 못 불러왔어요. 인터넷을 확인하고 다시 열어 주세요.</div>` : `<p class="meta">불러오는 중…</p>`
+    }`);
+  }
+  const d = dueCards().length;
+  const row = (c) => `<li><div><div class="en">${esc(c.en)}</div><div class="ko">${esc(c.ko)}</div>
+    <div class="meta">${c.done ? '외웠어요' : c.due <= kday() ? '오늘 복습' : `${+c.due.slice(5, 7)}월 ${+c.due.slice(8)}일에 다시`}${c.box && !c.done ? ` · ${c.box}번 맞힘` : ''}</div></div>
+    <button class="save" data-drop="${esc(c.id)}">빼기</button></li>`;
+  const now = cards.filter((c) => !c.done);
+  const done = cards.filter((c) => c.done);
+  view(`${back}<h1>내 표현</h1>
+    ${d ? `<button class="main wide" data-a="quiz">오늘 복습 ${d}개 하기</button>` : ''}
+    ${cards.length ? '' : `<p class="meta">아직 없어요. 한 문장씩 따라 하다가 해석이 나오면, 표현 옆의 저장을 눌러요. 하루에 3~5개면 충분해요.</p>`}
+    <div id="alarm" class="box">알림 상태 보는 중…</div>
+    ${now.length ? `<h2>외우는 중 ${now.length}</h2><ul class="cards">${now.map(row).join('')}</ul>` : ''}
+    ${done.length ? `<h2>외운 표현 ${done.length}</h2><ul class="cards">${done.map(row).join('')}</ul>` : ''}`);
+  renderAlarm();
+}
+
+// --- 문제 풀기 ---
+let quizId = null;
+let shown = false;
+function renderQuiz() {
+  showStage(false);
+  header();
+  if (!cards) return renderWords();
+  const want = route().q;
+  let c = cards.find((x) => x.id === quizId);
+  if (!c && want !== 'next') c = cards.find((x) => x.id === want);
+  if (!c) c = dueCards()[dueCards().length - 1]; // 먼저 저장한 것부터
+  if (!c) {
+    return view(`<h1>오늘 복습 끝</h1><p class="meta">틀린 건 내일, 맞힌 건 며칠 뒤에 다시 물어볼게요.</p>
+      <div class="acts col"><button class="main" data-a="words">내 표현 보기</button><button data-a="home">영상 목록</button></div>`);
+  }
+  if (c.id !== quizId) shown = false;
+  quizId = c.id;
+  view(`<button class="link" data-a="words">← 내 표현</button>
+    <div class="shad quiz">
+      <p class="step">영어로 뭐였지? 소리 내서 먼저 말해 봐요.</p>
+      <div class="qko">${esc(c.ko)}</div>
+      ${c.sent_ko && c.sent_ko !== c.ko ? `<p class="meta">장면에서: ${esc(c.sent_ko)}</p>` : ''}
+      ${
+        shown
+          ? `<div class="say"><span class="mark">${esc(c.en)}</span></div>
+             ${c.sent_en && c.sent_en !== c.en ? `<p class="qsent">${esc(c.sent_en)}</p>` : ''}
+             ${'speechSynthesis' in window ? `<button data-a="qSay">소리 듣기</button>` : ''}
+             <div class="acts two"><button data-a="qNo">몰랐어</button><button class="main" data-a="qYes">알았어</button></div>`
+          : `<button class="main wide" data-a="qShow">답 보기</button>`
+      }
+    </div>`);
+}
+async function grade(ok) {
+  const c = (cards || []).find((x) => x.id === quizId);
+  if (!c) return;
+  document.querySelectorAll('.quiz button').forEach((x) => (x.disabled = true));
+  const early = c.due > kday(); // 아직 때가 아닌데 맞힌 건 단계를 안 올림
+  let up = null;
+  if (!ok) up = { box: 0, due: kday(GAP[0]), done: false };
+  else if (!early && !c.done) {
+    const box = c.box + 1;
+    up = { box, due: kday(GAP[Math.min(box, 3)]), done: box >= 4 };
+  }
+  if (up) {
+    const { error } = await sb.from('cards').update(up).eq('id', c.id);
+    if (error) {
+      renderQuiz();
+      return alert('기록을 못 했어요. 인터넷을 확인하고 다시 눌러 주세요.');
+    }
+    Object.assign(c, up);
+  }
+  markToday();
+  quizId = null;
+  shown = false;
+  if (route().q === 'next') renderQuiz();
+  else location.hash = 'q=next';
+}
+function sayIt(text) {
+  const u = new SpeechSynthesisUtterance(text);
+  u.lang = 'en-US';
+  u.rate = 0.95;
+  speechSynthesis.cancel();
+  speechSynthesis.speak(u);
+}
+
+// --- 알림 켜기 ---
+const canPush = () => 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window;
+const isPhone = /iPhone|iPad|iPod/.test(navigator.userAgent) || (/Mac/.test(navigator.userAgent) && navigator.maxTouchPoints > 1);
+const inApp = () => navigator.standalone === true || matchMedia('(display-mode: standalone)').matches;
+async function mySub() {
+  const reg = await navigator.serviceWorker.getRegistration();
+  return reg && reg.pushManager ? reg.pushManager.getSubscription() : null;
+}
+async function renderAlarm(msg) {
+  const put = (h) => {
+    const el = $('alarm');
+    if (el) el.innerHTML = h + (msg ? `<div class="${msg.ok ? 'note' : 'err'}">${esc(msg.t)}</div>` : '');
+  };
+  if (isPhone && !inApp()) {
+    return put(`<b>알림 받기</b><br>아이폰은 홈 화면에 추가한 앱에서만 알림을 켤 수 있어요.
+      <ol class="how"><li>브라우저의 공유 버튼(Share)을 눌러요.</li><li>Add to Home Screen을 눌러요.</li><li>홈 화면의 듣기 노트를 열고 로그인해요.</li><li>이 화면으로 와서 알림 켜기를 눌러요.</li></ol>`);
+  }
+  if (!canPush()) return put('이 브라우저에서는 알림을 켤 수 없어요. 아이폰은 iOS 16.4 이상이어야 해요.');
+  if (Notification.permission === 'denied') {
+    return put('알림이 막혀 있어요. 아이폰 Settings → Notifications → 듣기 노트에서 Allow Notifications를 켜 주세요.');
+  }
+  const sub = await mySub().catch(() => null);
+  if (sub && Notification.permission === 'granted') {
+    return put(`<b>알림이 켜져 있어요</b><br>${TIMES}에 하나씩 물어봐요.<br>
+      <button data-a="pushTest">지금 하나 보내 보기</button> <button data-a="pushOff">알림 끄기</button>`);
+  }
+  put(`<b>알림 받기</b><br>${TIMES}에 표현을 하나씩 물어봐요.<br><button class="main" data-a="pushOn">알림 켜기</button>`);
+}
+async function pushOn() {
+  // 허락 창은 버튼을 누른 바로 그 순간에 물어봐야 뜸
+  const ok = await Notification.requestPermission();
+  if (ok !== 'granted') return renderAlarm({ t: '허용을 눌러야 알림을 보낼 수 있어요.' });
+  try {
+    const { key } = await callFn({ action: 'key' }, 'remind');
+    const raw = Uint8Array.from(atob(key.replace(/-/g, '+').replace(/_/g, '/')), (c) => c.charCodeAt(0));
+    const reg = await navigator.serviceWorker.ready;
+    const old = await reg.pushManager.getSubscription();
+    if (old) await old.unsubscribe();
+    const j = (await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: raw })).toJSON();
+    const { error } = await sb.from('push_subs').upsert({ endpoint: j.endpoint, p256dh: j.keys.p256dh, auth: j.keys.auth, tz: TZ });
+    if (error) throw error;
+    renderAlarm({ ok: 1, t: '켰어요.' });
+  } catch (e) {
+    const s = await mySub().catch(() => null);
+    if (s) await s.unsubscribe().catch(() => {}); // 반만 켜진 채로 두지 않게
+    renderAlarm({ t: `못 켰어요: ${e.message}` });
+  }
+}
+// 다른 나라로 가도 그곳 시간에 맞게 오도록, 앱을 열 때 시간대를 맞춤
+async function syncTz() {
+  if (!canPush()) return;
+  const s = await mySub().catch(() => null);
+  if (s) await sb.from('push_subs').update({ tz: TZ }).eq('endpoint', s.endpoint);
+}
+async function pushOff() {
+  const s = await mySub().catch(() => null);
+  if (s) {
+    await sb.from('push_subs').delete().eq('endpoint', s.endpoint);
+    await s.unsubscribe().catch(() => {});
+  }
+  renderAlarm({ ok: 1, t: '껐어요.' });
+}
+async function pushTest() {
+  try {
+    const r = await callFn({ action: 'test' }, 'remind');
+    renderAlarm(r.sent ? { ok: 1, t: '보냈어요. 몇 초 안에 와요.' } : { t: '못 보냈어요. 알림을 껐다가 다시 켜 주세요.' });
+  } catch (e) {
+    renderAlarm({ t: `못 보냈어요: ${e.message}` });
+  }
+}
+// 앱이 켜진 채로 알림을 누르면 서비스 워커가 어느 문제인지 알려 줌
+if ('serviceWorker' in navigator) {
+  navigator.serviceWorker.addEventListener('message', (e) => {
+    if (e.data && typeof e.data.go === 'string' && e.data.go.startsWith('q=')) location.hash = e.data.go;
+  });
+}
+
 // ---------- 실시간 동기화 ----------
 let channel = null;
 let timerLib = null;
@@ -844,7 +1078,15 @@ function onRoute() {
   if (!user) return;
   const r = route();
   if (r.v) openVideo(r.v);
-  else {
+  else if (r.w || r.q) {
+    cur = null;
+    shadowKey = '';
+    stopClip();
+    quizId = null;
+    shown = false;
+    if (r.q) renderQuiz();
+    else renderWords();
+  } else {
     cur = null;
     shadowKey = '';
     stopClip();
@@ -897,6 +1139,21 @@ document.addEventListener('click', async (e) => {
     if (!dbg) $('dbg')?.remove();
     return;
   }
+  const sv = e.target.closest('[data-save]');
+  if (sv && !sv.closest('.veil')) {
+    toggleSave(sv);
+    return;
+  }
+  const dr = e.target.closest('[data-drop]');
+  if (dr) {
+    const c = cards.find((x) => x.id === dr.dataset.drop);
+    if (!c || !confirm(`"${c.en}"을(를) 내 표현에서 뺄까요?`)) return;
+    const { error } = await sb.from('cards').delete().eq('id', c.id);
+    if (error) return alert('못 뺐어요. 인터넷을 확인하고 다시 눌러 주세요.');
+    cards = cards.filter((x) => x !== c);
+    renderWords();
+    return;
+  }
   const sc = e.target.closest('[data-sc]');
   if (sc && cur) {
     location.hash = `v=${cur.id}&sc=${sc.dataset.sc}`;
@@ -933,6 +1190,18 @@ document.addEventListener('click', async (e) => {
   if (a === 'back') location.hash = r0.v && (r0.sc != null || r0.all) ? `v=${r0.v}` : '';
   else if (a === 'all' && cur) location.hash = `v=${cur.id}&all=1`;
   else if (a === 'toScenes' && cur) location.hash = `v=${cur.id}`;
+  else if (a === 'home') location.hash = '';
+  else if (a === 'words') location.hash = 'w=1';
+  else if (a === 'quiz') location.hash = 'q=next';
+  else if (a === 'qShow') {
+    shown = true;
+    renderQuiz();
+  } else if (a === 'qYes' || a === 'qNo') grade(a === 'qYes');
+  else if (a === 'qSay') sayIt(cards.find((x) => x.id === quizId)?.en || '');
+  else if (a === 'pushOn' || a === 'pushOff' || a === 'pushTest') {
+    b.disabled = true;
+    ({ pushOn, pushOff, pushTest })[a]();
+  }
   else if (a === 'sMain') shadowMain();
   else if (a === 'sSkip') nextSentence();
   else if (a === 'partRetry') {
@@ -1049,7 +1318,12 @@ document.addEventListener('click', async (e) => {
 // 앱으로 돌아오면 최신 내용 다시 불러오기 (폰은 뒤로 가면 실시간 연결이 끊길 수 있음)
 document.addEventListener('visibilitychange', () => {
   if (!document.hidden && user) {
-    loadLibrary();
+    loadCards().then(() => {
+      const r = route();
+      if (r.w) renderWords();
+      else if (r.q && !quizId) renderQuiz();
+      loadLibrary();
+    });
     if (cur) loadSentences();
   }
 });
@@ -1074,7 +1348,8 @@ function start() {
       }
       if (was !== user.id) {
         subscribe();
-        loadLibrary().then(onRoute);
+        Promise.all([loadCards(), loadLibrary()]).then(onRoute);
+        syncTz();
       }
     });
   }
@@ -1115,7 +1390,7 @@ async function checkUpdate() {
 
 function canReload() {
   const r = route();
-  if (r.sc != null || r.all || partBusy.size) return false;
+  if (r.sc != null || r.all || r.q || partBusy.size) return false;
   return ![...document.querySelectorAll('#view input')].some((i) => i.value || i.disabled || i === document.activeElement);
 }
 

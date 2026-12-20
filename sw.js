@@ -1,6 +1,6 @@
 // 듣기 노트 서비스 워커: 홈 화면 앱으로 설치되게 하고, 인터넷이 끊겨도 화면은 뜨게 함
 // 항상 새 버전을 먼저 가져오고(network-first), 실패할 때만 저장해 둔 걸 씀
-const CACHE = 'ln-v5';
+const CACHE = 'ln-v6';
 const SHELL = ['./', './index.html', './style.css', './app.js', './config.js', './manifest.webmanifest', './icon-180.png', './icon-512.png'];
 
 self.addEventListener('install', (e) => {
@@ -29,5 +29,37 @@ self.addEventListener('fetch', (e) => {
         return res;
       })
       .catch(() => caches.match(req).then((r) => r || caches.match('./index.html')))
+  );
+});
+
+// ───────── 표현 알림 ─────────
+self.addEventListener('push', (e) => {
+  let d = {};
+  try {
+    d = e.data.json();
+  } catch (err) {
+    /* 내용이 없으면 기본 문구 */
+  }
+  e.waitUntil(
+    self.registration.showNotification(d.title || '듣기 노트', {
+      body: d.body || '오늘 외울 표현이 있어요.',
+      icon: './icon-180.png',
+      tag: 'ln-quiz', // 안 본 문제가 쌓이지 않게 새 것으로 바꿈
+      renotify: true,
+      data: { go: `q=${d.card || 'next'}` },
+    })
+  );
+});
+
+self.addEventListener('notificationclick', (e) => {
+  e.notification.close();
+  const go = (e.notification.data && e.notification.data.go) || 'q=next';
+  e.waitUntil(
+    self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then(async (list) => {
+      const w = list.find((c) => c.url.startsWith(self.registration.scope));
+      if (!w) return self.clients.openWindow(`./#${go}`);
+      w.postMessage({ go });
+      return w.focus();
+    })
   );
 });
