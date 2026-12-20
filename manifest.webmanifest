@@ -1,7 +1,7 @@
 {
   "id": "./",
-  "name": "듣기 노트",
-  "short_name": "듣기 노트",
+  "name": "Shadowing",
+  "short_name": "Shadowing",
   "description": "유튜브 링크만 넣으면 문장별 해석이 붙는 쉐도잉 노트",
   "start_url": "./",
   "scope": "./",

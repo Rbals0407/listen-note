@@ -1,6 +1,6 @@
 // 듣기 노트 서비스 워커: 홈 화면 앱으로 설치되게 하고, 인터넷이 끊겨도 화면은 뜨게 함
 // 항상 새 버전을 먼저 가져오고(network-first), 실패할 때만 저장해 둔 걸 씀
-const CACHE = 'ln-v6';
+const CACHE = 'ln-v7';
 const SHELL = ['./', './index.html', './style.css', './app.js', './config.js', './manifest.webmanifest', './icon-180.png', './icon-512.png'];
 
 self.addEventListener('install', (e) => {
@@ -41,7 +41,7 @@ self.addEventListener('push', (e) => {
     /* 내용이 없으면 기본 문구 */
   }
   e.waitUntil(
-    self.registration.showNotification(d.title || '듣기 노트', {
+    self.registration.showNotification(d.title || 'Shadowing', {
       body: d.body || '오늘 외울 표현이 있어요.',
       icon: './icon-180.png',
       tag: 'ln-quiz', // 안 본 문제가 쌓이지 않게 새 것으로 바꿈

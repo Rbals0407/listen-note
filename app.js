@@ -133,7 +133,7 @@ function renderLibrary(msg, busy) {
     )
     .join('');
   view(`
-    <h1>듣기 노트</h1>
+    <h1>Shadowing</h1>
     <button class="words" data-a="words"><b>내 표현</b><span class="meta">${cardLine()}</span></button>
     <form id="addForm" class="add">
       <input id="url" type="url" inputmode="url" placeholder="유튜브 링크 붙여넣기" autocomplete="off" autocapitalize="off" ${busy ? 'disabled' : ''}>
@@ -986,11 +986,11 @@ async function renderAlarm(msg) {
   };
   if (isPhone && !inApp()) {
     return put(`<b>알림 받기</b><br>아이폰은 홈 화면에 추가한 앱에서만 알림을 켤 수 있어요.
-      <ol class="how"><li>브라우저의 공유 버튼(Share)을 눌러요.</li><li>Add to Home Screen을 눌러요.</li><li>홈 화면의 듣기 노트를 열고 로그인해요.</li><li>이 화면으로 와서 알림 켜기를 눌러요.</li></ol>`);
+      <ol class="how"><li>브라우저의 공유 버튼(Share)을 눌러요.</li><li>Add to Home Screen을 눌러요.</li><li>홈 화면의 Shadowing을 열고 로그인해요.</li><li>이 화면으로 와서 알림 켜기를 눌러요.</li></ol>`);
   }
   if (!canPush()) return put('이 브라우저에서는 알림을 켤 수 없어요. 아이폰은 iOS 16.4 이상이어야 해요.');
   if (Notification.permission === 'denied') {
-    return put('알림이 막혀 있어요. 아이폰 Settings → Notifications → 듣기 노트에서 Allow Notifications를 켜 주세요.');
+    return put('알림이 막혀 있어요. 아이폰 Settings → Notifications → Shadowing에서 Allow Notifications를 켜 주세요.');
   }
   const sub = await mySub().catch(() => null);
   if (sub && Notification.permission === 'granted') {
