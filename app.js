@@ -227,13 +227,11 @@ let step = 0; // 0 듣기 전 · 1 가리고 들음 · 2 영어 봄 · 3 해석 
 let watching = false; // 장면 통째로 보기
 let watchEn = false; // 통째로 볼 때 영어 보이기
 let introDone = false; // 처음 통째로 보기를 했는지
-let stopAt = null; // 여기서 멈춤 (한 문장만 틀 때)
-let onStop = null;
+let clip = null; // 지금 트는 구간 { from, to, cb, armed, at, stopped }
 let shadowKey = '';
 
 function stopClip() {
-  stopAt = null;
-  onStop = null;
+  clip = null;
   try {
     if (ready) player.pauseVideo();
   } catch (e) {
@@ -243,9 +241,39 @@ function stopClip() {
 
 function playClip(from, to, cb) {
   playFrom(from);
-  stopAt = to;
-  onStop = cb || null;
+  clip = { from, to, cb: cb || null, armed: false, at: Date.now(), stopped: 0, reseek: 0 };
   markToday();
+}
+
+// 구간 끝에서 멈추기. 브라우저마다 재생 상태와 시간이 늦게 오기도 해서:
+// - 옮겨 간 위치의 시간이 실제로 보인 뒤에만(armed) 끝났는지 판단
+// - 멈추라는 말을 놓칠 수 있어서, 진짜 멈출 때까지 잠깐 동안 계속 말함
+function clipTick(t, state) {
+  const c = clip;
+  if (!c) return false;
+  const S = YT.PlayerState;
+  const now = Date.now();
+  if (c.stopped) {
+    if (state === S.PAUSED || state === S.ENDED || now - c.stopped > 1500) clip = null;
+    else player.pauseVideo();
+    return true;
+  }
+  if (t >= c.from - 1.5 && t < c.to) c.armed = true;
+  const waited = now - c.at;
+  const past = t >= c.to + 0.15 && (c.armed || (waited > 2500 && t < c.to + 5 && state === S.PLAYING));
+  if (past || (c.armed && state === S.ENDED)) {
+    c.stopped = now;
+    player.pauseVideo();
+    if (c.cb) c.cb();
+    return true;
+  }
+  // 엉뚱한 곳이 재생되고 있으면 (위치 이동을 놓친 경우) 다시 옮김
+  if (!c.armed && waited > 3000 && state === S.PLAYING && c.reseek < 2) {
+    c.reseek++;
+    c.at = now;
+    player.seekTo(Math.max(0, c.from - 0.05), true);
+  }
+  return false;
 }
 
 async function openVideo(id) {
@@ -735,6 +763,21 @@ function findIdx(t) {
   return ans >= 0 ? sents[ans].idx : -1;
 }
 
+// 문제 찾기용: 쉐도잉 화면 맨 위 "장면 1 / 20" 줄을 누르면 재생 상태가 보임
+let dbg = false;
+function dbgLine(t, state) {
+  const el = document.querySelector('.sh-top');
+  if (!el) return;
+  let d = $('dbg');
+  if (!d) {
+    d = document.createElement('div');
+    d.id = 'dbg';
+    d.className = 'meta';
+    el.after(d);
+  }
+  d.textContent = `상태 ${state} · 시간 ${t.toFixed(1)} · ${clip ? `멈출 곳 ${clip.to.toFixed(1)}${clip.armed ? '' : ' (이동 중)'}${clip.stopped ? ' (멈추는 중)' : ''}` : '멈출 곳 없음'}`;
+}
+
 // 0.1초마다: 지금 문장 표시, 한 문장 반복
 setInterval(() => {
   if (!ready || !cur || $('stage').hidden || !sents.length) return;
@@ -746,14 +789,8 @@ setInterval(() => {
   } catch (e) {
     return;
   }
-  if (stopAt != null && state === YT.PlayerState.PLAYING && t >= stopAt + 0.15) {
-    player.pauseVideo();
-    const f = onStop;
-    stopAt = null;
-    onStop = null;
-    if (f) f();
-    return;
-  }
+  if (dbg) dbgLine(t, state);
+  if (clipTick(t, state)) return;
   if (watching && state === YT.PlayerState.PLAYING) {
     const el = $('wLine');
     const i = findIdx(t);
@@ -853,6 +890,11 @@ document.addEventListener('click', async (e) => {
   const open = e.target.closest('[data-open]');
   if (open) {
     location.hash = `v=${open.dataset.open}`;
+    return;
+  }
+  if (e.target.closest('.sh-top')) {
+    dbg = !dbg;
+    if (!dbg) $('dbg')?.remove();
     return;
   }
   const sc = e.target.closest('[data-sc]');
