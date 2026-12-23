@@ -252,53 +252,10 @@ function groupShort(rows, cuts) {
   return out;
 }
 
-// ---------- 싱크 맞추기 ----------
-// 소리와 문장 시간이 어긋나면 그 문장부터 장면 끝까지 같이 옮김 (원래 시간은 t0, t1에 그대로 둠)
-// ln.sync[영상][장면] = { from: { 문장 원래 시작: 옮길 초 }, end: { 문장 원래 시작: 끝을 늘릴 초 } }
-const sync = local.get('ln.sync', {});
-const r1 = (n) => Math.round(n * 10) / 10;
-function shiftOf(u) {
-  const m = ((sync[cur.id] || {})[u.seg] || {}).from || {};
-  return r1(Object.keys(m).reduce((a, k) => (+k <= u.t0 + 0.001 ? a + m[k] : a), 0));
-}
-function applySync(list) {
-  for (const u of list) {
-    const d = shiftOf(u);
-    const e = (((sync[cur.id] || {})[u.seg] || {}).end || {})[u.t0] || 0;
-    u.start_sec = Math.max(0, u.t0 + d);
-    u.end_sec = Math.max(u.start_sec + 0.5, u.t1 + d + e);
-  }
-}
-function moveSync(kind, by) {
-  const s = curSent();
-  if (!s) return;
-  const v = (sync[cur.id] = sync[cur.id] || {});
-  if (kind === 'reset') delete v[s.seg];
-  else {
-    const c = (v[s.seg] = v[s.seg] || { from: {}, end: {} });
-    c[kind][s.t0] = r1((c[kind][s.t0] || 0) + by);
-  }
-  local.set('ln.sync', sync);
-  applySync(sents);
-  if (step === 0) step = 1;
-  renderShadow();
-  playSent(s);
-}
-// Gemini가 받아 적은 시간은 어림값이라 앞뒤를 조금 넉넉하게 틂
+// Gemini가 받아 적은 시간은 조금 어긋날 수 있어서 앞뒤를 넉넉하게 틂
 function playSent(s, cb) {
   const pad = cur.source === 'gemini' ? 0.3 : 0;
   playClip(Math.max(0, s.start_sec - pad), s.end_sec + pad, cb);
-}
-let syncOpen = false;
-function syncHtml(s) {
-  if (!syncOpen) return `<button class="link" data-a="syncOpen">소리랑 문장이 안 맞아요</button>`;
-  const d = shiftOf(s);
-  return `<div class="box sync"><b>싱크 맞추기</b><div class="meta">누르면 0.5초씩 옮기고 다시 들려줘요. 이 문장부터 장면 끝까지 같이 맞춰져요.${
-    d ? ` 지금 ${Math.abs(d)}초 ${d < 0 ? '앞으로' : '뒤로'} 옮겼어요.` : ''
-  }</div>
-    <button data-a="syncEarly">앞이 잘려요</button> <button data-a="syncLate">앞 문장이 들려요</button>
-    <button data-a="syncEnd">끝이 잘려요</button> <button data-a="syncReset">원래대로</button>
-    <button data-a="syncOpen">닫기</button></div>`;
 }
 
 let capScenes = []; // 자막 있는 영상의 장면들 (묶은 문장 번호로)
@@ -313,14 +270,7 @@ function setSents(rows) {
     const k = units.findIndex((x) => x.raw >= raw);
     return k < 0 ? units.length : k;
   };
-  let seg = -1;
-  for (const u of units) {
-    if (gem) seg = Math.floor(u.start_sec / GWIN);
-    else while (base[seg + 1] && u.raw >= base[seg + 1].a) seg++;
-    Object.assign(u, { seg, t0: u.start_sec, t1: u.end_sec });
-  }
   capScenes = base.map((c) => ({ ...c, a: at(c.a), b: at(c.b) }));
-  applySync(units);
   sents = units;
   const p = vp(cur.id);
   if (!p.u && rows.length) {
@@ -340,8 +290,8 @@ function setSents(rows) {
   } else if (here && scenes[scIdx]) {
     // 해석이 오면서 묶음이 달라져도 하던 문장에 그대로 있게
     let k = -1;
-    units.forEach((x, i) => x.idx <= here.idx && (k = i));
-    const a = gem ? units.findIndex((x) => x.t0 >= scenes[scIdx].s - 0.01) : capScenes[scIdx] ? capScenes[scIdx].a : -1;
+    units.forEach((x, i) => (gem ? x.start_sec <= here.start_sec + 0.5 : x.idx <= here.idx) && (k = i));
+    const a = gem ? units.findIndex((x) => x.start_sec >= scenes[scIdx].s - 0.01) : capScenes[scIdx] ? capScenes[scIdx].a : -1;
     if (k >= 0 && a >= 0 && k >= a) pos = k - a;
   }
 }
@@ -548,9 +498,9 @@ function windowScenes() {
   for (let s0 = 0; s0 < dur; s0 += GWIN) {
     if (endAt != null && s0 >= endAt) break;
     const e0 = Math.min(s0 + GWIN, dur);
-    let a = sents.findIndex((x) => x.t0 >= s0 - 0.01);
+    let a = sents.findIndex((x) => x.start_sec >= s0 - 0.01);
     if (a < 0) a = sents.length;
-    let b = sents.findIndex((x) => x.t0 >= e0);
+    let b = sents.findIndex((x) => x.start_sec >= e0);
     if (b < 0) b = sents.length;
     out.push({ a, b, s: s0, e: e0, win: true });
   }
@@ -565,6 +515,10 @@ function sceneRange(k) {
 }
 const sceneReady = (c) => c.b > c.a && sents.slice(c.a, c.b).every((x) => x.ko);
 
+// 1분씩 나눠 들어 시간을 정확히 맞춘 장면인지 (예전에 만든 장면은 열 때 한 번 다시 만듦)
+const noFine = new Set(); // 다시 해 봤는데 안 된 장면은 있던 걸 그대로 씀
+const isFine = (k) => noFine.has(`${cur.id}|${k}`) || ((cur.progress || {}).fine || []).includes(scenes[k].s);
+
 // 장면 하나만 해석 만들기 (열 때, 그리고 끝나 갈 때 다음 장면 미리)
 const partBusy = new Set();
 const partErr = {};
@@ -573,7 +527,7 @@ async function ensurePart(k) {
   if (!cur || !scenes[k]) return;
   const c = scenes[k];
   const heard = (cur.progress || {}).heard || [];
-  const needHear = c.win && !heard.includes(c.s);
+  const needHear = c.win && (!heard.includes(c.s) || !isFine(k));
   if (!needHear && sceneReady(c)) return;
   const key = `${cur.id}|${k}`;
   if (partBusy.has(key) || partErr[key]) return; // 실패하면 자동으로 다시 안 함 (버튼으로)
@@ -585,18 +539,20 @@ async function ensurePart(k) {
   const [from, to] = sceneRange(k);
   try {
     for (let n = 0; n < 6; n++) {
-      const r = await callFn({ action: 'part', video_id: vid, from, to });
+      const r = await callFn({ action: 'part', video_id: vid, from, to, dur: c.win ? videoDur() : 0 });
       if (!cur || cur.id !== vid) break;
       if (!r.left || !r.done) break;
     }
   } catch (e) {
-    partErr[key] = e.message;
+    if (c.win && c.b > c.a && sceneReady(c)) noFine.add(key); // 있던 문장으로 그냥 진행
+    else partErr[key] = e.message;
   } finally {
     partBusy.delete(key);
   }
   if (cur && cur.id === vid) {
     await loadSentences();
-    if (partErr[key]) renderStudy();
+    if (c.win && !isFine(k) && !partErr[key]) noFine.add(key);
+    if (partErr[key] || noFine.has(key)) renderStudy();
   }
 }
 function partState(k) {
@@ -662,11 +618,14 @@ function renderShadow() {
   ensurePart(scIdx);
   if (n && pos >= n - 5) ensurePart(scIdx + 1); // 끝나 가면 다음 장면 미리
   const ps = partState(scIdx);
-  if (!n) {
+  const redo = n && c.win && !isFine(scIdx) && !ps.err;
+  if (!n || redo) {
     view(`<div class="shad">
       <div class="sh-top"><span>장면 ${scIdx + 1} / ${scenes.length}</span><span>${fmt(c.s)} ~ ${fmt(c.e)}</span></div>
       ${
-        ps.err
+        redo
+          ? `<p class="step">소리랑 문장 시간을 다시 맞추는 중이에요. 처음 한 번만 하고, 1분쯤 걸려요.</p>`
+          : ps.err
           ? `<div class="box bad">${esc(ps.err)}<br><button data-a="partRetry">다시 해 보기</button></div>`
           : ps.busy || (c.win && !((cur.progress || {}).heard || []).includes(c.s))
             ? `<p class="step">이 장면 문장과 해석을 만드는 중이에요. 1분쯤 걸려요.</p>`
@@ -711,12 +670,11 @@ function renderShadow() {
   const s = sents[c.a + pos];
   const ex = exHtml(s, true);
   const ko = s.ko
-    ? `<div class="ko big">${esc(s.ko)}</div>${ex ? `<ul class="ex">${ex}</ul>` : ''}`
+    ? `<div class="ko big">${esc(s.ko)}</div>${ex && step >= 3 ? `<ul class="ex">${ex}</ul>` : ''}`
     : `<div class="ko wait">${ps.err ? '해석을 아직 못 만들었어요' : '해석 만드는 중… 잠깐만요'}</div>`;
   const dur = Math.max(1.5, (s.end_sec - s.start_sec) * 1.4 + 1);
   view(`<div class="shad">${top}
     ${ps.err && !s.ko ? `<div class="box bad">${esc(ps.err)}<br><button data-a="partRetry">다시 해 보기</button></div>` : ''}
-    ${syncOpen ? syncHtml(s) : ''}
     <p class="step">${STEP_HINT[step]}</p>
     <div class="say${step >= 2 ? '' : ' hidden'}"${step >= 2 ? '' : ' aria-label="가려진 영어 문장"'}>${esc(s.en)}</div>
     <div class="kobox${step >= 3 ? '' : ' veil'}">${ko}</div>
@@ -727,7 +685,7 @@ function renderShadow() {
       <button data-a="sAgain">다시 듣기</button>
       <button data-a="slow" class="${rate < 1 ? 'on' : ''}">느리게</button>
       <button data-a="sSkip">넘기기</button>
-    </div>${syncOpen ? '' : syncHtml(s)}</div>`);
+    </div></div>`);
 }
 
 function endWatch() {
@@ -983,13 +941,13 @@ function pickExpr(s, k) {
 function saveBtn(s, k) {
   const x = pickExpr(s, k);
   const on = x && findCard(x.en, x.ko);
-  return `<button class="save${on ? ' on' : ''}" data-save="${s.idx}" data-k="${k}">${on ? '저장됨' : k === 'all' ? '문장 저장' : '저장'}</button>`;
+  return `<button class="save${on ? ' on' : ''}" data-save="${s.idx}" data-k="${k}">${on ? '저장됨' : '저장'}</button>`;
 }
 function exHtml(s, whole) {
   const li = (s.expressions || []).map(
     (x, k) => `<li><span><span class="mark">${esc(x.phrase)}</span> ${esc(x.meaning)}</span>${saveBtn(s, k)}</li>`
   );
-  if (whole && s.ko) li.push(`<li><span class="meta">이 문장 통째로</span>${saveBtn(s, 'all')}</li>`);
+  if (whole && s.ko && !li.length) li.push(`<li><span class="meta">이 문장</span>${saveBtn(s, 'all')}</li>`);
   return li.join('');
 }
 async function toggleSave(b) {
@@ -1012,7 +970,7 @@ async function toggleSave(b) {
   else await loadCards();
   const on = !!findCard(x.en, x.ko);
   b.classList.toggle('on', on);
-  b.textContent = on ? '저장됨' : b.dataset.k === 'all' ? '문장 저장' : '저장';
+  b.textContent = on ? '저장됨' : '저장';
 }
 
 // --- 내 표현 목록 ---
@@ -1336,17 +1294,6 @@ document.addEventListener('click', async (e) => {
     b.disabled = true;
     ({ pushOn, pushOff, pushTest })[a]();
   }
-  else if (a === 'syncOpen') {
-    syncOpen = !syncOpen;
-    if (step === 4) {
-      stopClip();
-      step = 3;
-    }
-    renderShadow();
-  } else if (a === 'syncEarly') moveSync('from', -0.5);
-  else if (a === 'syncLate') moveSync('from', 0.5);
-  else if (a === 'syncEnd') moveSync('end', 0.5);
-  else if (a === 'syncReset') moveSync('reset');
   else if (a === 'sMain') shadowMain();
   else if (a === 'sSkip') nextSentence();
   else if (a === 'partRetry') {
