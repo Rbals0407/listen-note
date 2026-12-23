@@ -214,6 +214,82 @@ function makeScenes(list) {
   return out;
 }
 
+// ---------- 짧은 한마디 묶기 ----------
+// "헉!", "오케이!" 같은 짧은 말은 혼자 두지 않고 가까운 문장에 붙임. 말이 덜 끝난 줄은 다음 줄과 이음.
+// 장면 경계(cuts)는 넘지 않음
+const nWords = (t) => String(t || '').split(/\s+/).filter((w) => /[\p{L}\p{N}]/u.test(w)).length;
+// 짧은 말만 여러 개 모인 것도 짧은 걸로 봄 ("Nothing. Oh my God!")
+const isShort = (x) => String(x.en).split(/[.!?…]+/).every((p) => nWords(p) <= 3);
+const ended = (x) => /[.!?…]["'”’)\]]*$/.test(String(x.en).trim());
+function groupShort(rows, cuts) {
+  const punct = rows.filter(ended).length > rows.length / 2; // 문장부호가 있는 자막인지
+  const out = [];
+  let u = null;
+  const fits = (a, b, words, sec) => nWords(a.en) + nWords(b.en) <= words && b.end_sec - a.start_sec <= sec;
+  rows.forEach((x, i) => {
+    let join = false;
+    if (u && !cuts.has(i)) {
+      const gap = x.start_sec - u.end_sec;
+      const nx = cuts.has(i + 1) ? null : rows[i + 1];
+      if (punct && !ended(u)) join = gap < 3 && fits(u, x, 40, 15);
+      else if (isShort(u)) join = gap < 6 && fits(u, x, 24, 10);
+      else if (isShort(x) && gap < 6 && fits(u, x, 24, 10)) {
+        // 앞 문장과 뒤 문장 중 가까운 쪽에 붙임. 앞이 질문이면 대답이니까 앞에
+        const g2 = nx ? nx.start_sec - x.end_sec : Infinity;
+        join = g2 >= 6 || !fits(x, nx, 24, 10) || gap < g2 - 0.3 || (/\?["'”’)\]]*$/.test(u.en) && gap <= g2 + 0.3);
+      }
+    }
+    if (join) {
+      u.en += ` ${x.en}`;
+      u.ko = u.ko && x.ko ? `${u.ko} ${x.ko}` : null;
+      u.end_sec = Math.max(u.end_sec, x.end_sec);
+      u.expressions = [...u.expressions, ...(x.expressions || [])];
+    } else {
+      u = { ...x, expressions: [...(x.expressions || [])], raw: i };
+      out.push(u);
+    }
+  });
+  return out;
+}
+
+let capScenes = []; // 자막 있는 영상의 장면들 (묶은 문장 번호로)
+function setSents(rows) {
+  const gem = cur.source === 'gemini';
+  const base = gem ? [] : makeScenes(rows); // 장면은 묶기 전 문장으로 나눠서, 전에 끝낸 장면 번호가 그대로 맞음
+  const cuts = new Set(base.map((c) => c.a));
+  if (gem) rows.forEach((x, i) => i && Math.floor(x.start_sec / GWIN) !== Math.floor(rows[i - 1].start_sec / GWIN) && cuts.add(i));
+  const here = route().sc != null ? curSent() : null; // 지금 하던 문장
+  const units = groupShort(rows, cuts);
+  const at = (raw) => {
+    const k = units.findIndex((x) => x.raw >= raw);
+    return k < 0 ? units.length : k;
+  };
+  capScenes = base.map((c) => ({ ...c, a: at(c.a), b: at(c.b) }));
+  sents = units;
+  const p = vp(cur.id);
+  if (!p.u && rows.length) {
+    // 묶기 전에 저장한 위치를 새 번호로 바꿈 (한 번만)
+    p.u = 1;
+    for (const k of Object.keys(p.at)) {
+      let a = gem ? rows.findIndex((x) => x.start_sec >= k * GWIN - 0.01) : base[k] ? base[k].a : -1;
+      if (a < 0) continue;
+      const to = a + p.at[k];
+      const end = gem ? rows.length : base[k].b;
+      let n = units.filter((x) => x.raw >= a && x.raw < Math.min(to, end)).length;
+      if (to < end && !units.some((x) => x.raw === to)) n--; // 묶음 가운데였으면 그 묶음부터
+      p.at[k] = Math.max(0, n);
+    }
+    saveProg();
+    if (route().sc != null) pos = p.at[scIdx] || 0;
+  } else if (here && scenes[scIdx]) {
+    // 해석이 오면서 묶음이 달라져도 하던 문장에 그대로 있게
+    let k = -1;
+    units.forEach((x, i) => x.idx <= here.idx && (k = i));
+    const a = gem ? units.findIndex((x) => x.start_sec >= scenes[scIdx].s - 0.01) : capScenes[scIdx] ? capScenes[scIdx].a : -1;
+    if (k >= 0 && a >= 0 && k >= a) pos = k - a;
+  }
+}
+
 // 영상마다 어디까지 했는지 (이 기기에 저장)
 const prog = local.get('ln.prog', {});
 function vp(id) {
@@ -310,6 +386,7 @@ async function openVideo(id) {
     repeatIdx = null;
     revealed = new Set();
     sents = [];
+    capScenes = [];
   }
   cur = v;
   $('vTitle').textContent = v.title || '';
@@ -331,7 +408,7 @@ async function loadSentences() {
     cur = v;
     $('vTitle').textContent = v.title || '';
   }
-  if (!error) sents = rows || [];
+  if (!error) setSents(rows || []);
   if (route().sc != null && (step === 4 || watching) && scenes.length) return; // 말하는 중엔 화면을 다시 그리지 않음
   renderStudy();
 }
@@ -473,7 +550,7 @@ function partState(k) {
 
 function renderStudy() {
   if (!cur) return;
-  scenes = cur.source === 'gemini' ? windowScenes() : makeScenes(sents);
+  scenes = cur.source === 'gemini' ? windowScenes() : capScenes;
   const p = vp(cur.id);
   if (p.n !== scenes.length && cur.status === 'ready') {
     p.n = scenes.length;
