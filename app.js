@@ -252,6 +252,55 @@ function groupShort(rows, cuts) {
   return out;
 }
 
+// ---------- 싱크 맞추기 ----------
+// 소리와 문장 시간이 어긋나면 그 문장부터 장면 끝까지 같이 옮김 (원래 시간은 t0, t1에 그대로 둠)
+// ln.sync[영상][장면] = { from: { 문장 원래 시작: 옮길 초 }, end: { 문장 원래 시작: 끝을 늘릴 초 } }
+const sync = local.get('ln.sync', {});
+const r1 = (n) => Math.round(n * 10) / 10;
+function shiftOf(u) {
+  const m = ((sync[cur.id] || {})[u.seg] || {}).from || {};
+  return r1(Object.keys(m).reduce((a, k) => (+k <= u.t0 + 0.001 ? a + m[k] : a), 0));
+}
+function applySync(list) {
+  for (const u of list) {
+    const d = shiftOf(u);
+    const e = (((sync[cur.id] || {})[u.seg] || {}).end || {})[u.t0] || 0;
+    u.start_sec = Math.max(0, u.t0 + d);
+    u.end_sec = Math.max(u.start_sec + 0.5, u.t1 + d + e);
+  }
+}
+function moveSync(kind, by) {
+  const s = curSent();
+  if (!s) return;
+  const v = (sync[cur.id] = sync[cur.id] || {});
+  if (kind === 'reset') delete v[s.seg];
+  else {
+    const c = (v[s.seg] = v[s.seg] || { from: {}, end: {} });
+    c[kind][s.t0] = r1((c[kind][s.t0] || 0) + by);
+  }
+  local.set('ln.sync', sync);
+  applySync(sents);
+  if (step === 0) step = 1;
+  renderShadow();
+  playSent(s);
+}
+// Gemini가 받아 적은 시간은 어림값이라 앞뒤를 조금 넉넉하게 틂
+function playSent(s, cb) {
+  const pad = cur.source === 'gemini' ? 0.3 : 0;
+  playClip(Math.max(0, s.start_sec - pad), s.end_sec + pad, cb);
+}
+let syncOpen = false;
+function syncHtml(s) {
+  if (!syncOpen) return `<button class="link" data-a="syncOpen">소리랑 문장이 안 맞아요</button>`;
+  const d = shiftOf(s);
+  return `<div class="box sync"><b>싱크 맞추기</b><div class="meta">누르면 0.5초씩 옮기고 다시 들려줘요. 이 문장부터 장면 끝까지 같이 맞춰져요.${
+    d ? ` 지금 ${Math.abs(d)}초 ${d < 0 ? '앞으로' : '뒤로'} 옮겼어요.` : ''
+  }</div>
+    <button data-a="syncEarly">앞이 잘려요</button> <button data-a="syncLate">앞 문장이 들려요</button>
+    <button data-a="syncEnd">끝이 잘려요</button> <button data-a="syncReset">원래대로</button>
+    <button data-a="syncOpen">닫기</button></div>`;
+}
+
 let capScenes = []; // 자막 있는 영상의 장면들 (묶은 문장 번호로)
 function setSents(rows) {
   const gem = cur.source === 'gemini';
@@ -264,7 +313,14 @@ function setSents(rows) {
     const k = units.findIndex((x) => x.raw >= raw);
     return k < 0 ? units.length : k;
   };
+  let seg = -1;
+  for (const u of units) {
+    if (gem) seg = Math.floor(u.start_sec / GWIN);
+    else while (base[seg + 1] && u.raw >= base[seg + 1].a) seg++;
+    Object.assign(u, { seg, t0: u.start_sec, t1: u.end_sec });
+  }
   capScenes = base.map((c) => ({ ...c, a: at(c.a), b: at(c.b) }));
+  applySync(units);
   sents = units;
   const p = vp(cur.id);
   if (!p.u && rows.length) {
@@ -285,7 +341,7 @@ function setSents(rows) {
     // 해석이 오면서 묶음이 달라져도 하던 문장에 그대로 있게
     let k = -1;
     units.forEach((x, i) => x.idx <= here.idx && (k = i));
-    const a = gem ? units.findIndex((x) => x.start_sec >= scenes[scIdx].s - 0.01) : capScenes[scIdx] ? capScenes[scIdx].a : -1;
+    const a = gem ? units.findIndex((x) => x.t0 >= scenes[scIdx].s - 0.01) : capScenes[scIdx] ? capScenes[scIdx].a : -1;
     if (k >= 0 && a >= 0 && k >= a) pos = k - a;
   }
 }
@@ -492,9 +548,9 @@ function windowScenes() {
   for (let s0 = 0; s0 < dur; s0 += GWIN) {
     if (endAt != null && s0 >= endAt) break;
     const e0 = Math.min(s0 + GWIN, dur);
-    let a = sents.findIndex((x) => x.start_sec >= s0 - 0.01);
+    let a = sents.findIndex((x) => x.t0 >= s0 - 0.01);
     if (a < 0) a = sents.length;
-    let b = sents.findIndex((x) => x.start_sec >= e0);
+    let b = sents.findIndex((x) => x.t0 >= e0);
     if (b < 0) b = sents.length;
     out.push({ a, b, s: s0, e: e0, win: true });
   }
@@ -660,6 +716,7 @@ function renderShadow() {
   const dur = Math.max(1.5, (s.end_sec - s.start_sec) * 1.4 + 1);
   view(`<div class="shad">${top}
     ${ps.err && !s.ko ? `<div class="box bad">${esc(ps.err)}<br><button data-a="partRetry">다시 해 보기</button></div>` : ''}
+    ${syncOpen ? syncHtml(s) : ''}
     <p class="step">${STEP_HINT[step]}</p>
     <div class="say${step >= 2 ? '' : ' hidden'}"${step >= 2 ? '' : ' aria-label="가려진 영어 문장"'}>${esc(s.en)}</div>
     <div class="kobox${step >= 3 ? '' : ' veil'}">${ko}</div>
@@ -670,7 +727,7 @@ function renderShadow() {
       <button data-a="sAgain">다시 듣기</button>
       <button data-a="slow" class="${rate < 1 ? 'on' : ''}">느리게</button>
       <button data-a="sSkip">넘기기</button>
-    </div></div>`);
+    </div>${syncOpen ? '' : syncHtml(s)}</div>`);
 }
 
 function endWatch() {
@@ -699,12 +756,12 @@ function shadowMain() {
   if (step === 0) {
     step = 1;
     renderShadow();
-    playClip(s.start_sec, s.end_sec);
+    playSent(s);
   } else if (step === 1 || step === 2) {
     step++;
     renderShadow();
   } else if (step === 3) {
-    playClip(s.start_sec, s.end_sec, () => {
+    playSent(s, () => {
       step = 4;
       renderShadow();
     });
@@ -721,7 +778,7 @@ function nextSentence() {
   const nx = pos < c.b - c.a ? curSent() : null;
   step = nx ? 1 : 0;
   renderShadow();
-  if (nx) playClip(nx.start_sec, nx.end_sec);
+  if (nx) playSent(nx);
 }
 
 function renderAll() {
@@ -1279,6 +1336,17 @@ document.addEventListener('click', async (e) => {
     b.disabled = true;
     ({ pushOn, pushOff, pushTest })[a]();
   }
+  else if (a === 'syncOpen') {
+    syncOpen = !syncOpen;
+    if (step === 4) {
+      stopClip();
+      step = 3;
+    }
+    renderShadow();
+  } else if (a === 'syncEarly') moveSync('from', -0.5);
+  else if (a === 'syncLate') moveSync('from', 0.5);
+  else if (a === 'syncEnd') moveSync('end', 0.5);
+  else if (a === 'syncReset') moveSync('reset');
   else if (a === 'sMain') shadowMain();
   else if (a === 'sSkip') nextSentence();
   else if (a === 'partRetry') {
@@ -1293,7 +1361,7 @@ document.addEventListener('click', async (e) => {
         step = 1;
         renderShadow();
       }
-      playClip(s.start_sec, s.end_sec);
+      playSent(s);
     }
   } else if (a === 'sPrev') {
     if (pos > 0) {
@@ -1302,7 +1370,7 @@ document.addEventListener('click', async (e) => {
       step = 1;
       renderShadow();
       const s = curSent();
-      playClip(s.start_sec, s.end_sec);
+      playSent(s);
     }
   } else if (a === 'slow') {
     rate = rate < 1 ? 1 : 0.75;
