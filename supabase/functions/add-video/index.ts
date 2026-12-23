@@ -526,20 +526,58 @@ async function translateRows(D: DB, video: any, todo: Sent[], ctxBefore: Sent[],
   return { done, err, status };
 }
 
+// 한 장면을 1분씩 나눠 동시에 들음. 길게 한 번에 들으면 뒤로 갈수록 시간이 밀려서.
+// 각 조각은 앞 2초·뒤 4초를 더 들려줘서 경계에서 문장이 잘리지 않게 하고, 자기 구간에서 시작한 문장만 씀
+const CHUNK = 60;
+export async function transcribeFine(
+  vid: string, title: string, from: number, to: number, dur: number, variant: number,
+  hear: typeof transcribeWindow = transcribeWindow
+): Promise<WindowResult> {
+  const starts: number[] = [];
+  for (let s = from; s < to - 1; s += CHUNK) starts.push(s);
+  if (starts.length > 1 && to - starts[starts.length - 1] < 10) starts.pop(); // 10초도 안 되는 꼬리는 앞 조각에
+  const limit = dur > 0 ? Math.floor(dur) : to;
+  const parts = await Promise.all(
+    starts.map((s, k) => {
+      const a = Math.max(0, s - 2);
+      const last = k === starts.length - 1;
+      return hear(vid, title, a, variant, Math.min(limit, (last ? to : s + CHUNK) + 4) - a);
+    })
+  );
+  const norm = (x: string) => x.toLowerCase().replace(/[^a-z0-9']/g, "");
+  const rows: Sent[] = [];
+  parts.forEach((p, k) => {
+    const lo = k ? starts[k] - 0.5 : from;
+    const hi = k === starts.length - 1 ? to : starts[k + 1] + 0.5;
+    for (const r of p.rows) {
+      if (r.start_sec < lo || r.start_sec >= hi) continue;
+      if (rows.some((o) => Math.abs(o.start_sec - r.start_sec) < 3 && k > 0 && o.start_sec > lo - 3 && norm(o.en) === norm(r.en) && !p.rows.includes(o))) continue; // 경계에서 두 번 들린 문장
+      rows.push(r);
+    }
+  });
+  rows.sort((a, b) => a.start_sec - b.start_sec);
+  for (let i = 0; i < rows.length - 1; i++) {
+    if (rows[i].end_sec > rows[i + 1].start_sec) rows[i].end_sec = r2(Math.max(rows[i].start_sec + 0.3, rows[i + 1].start_sec));
+  }
+  return { rows, end: parts[0].end, variant: parts[0].variant };
+}
+
 // 한 장면(from~to초)만: 자막이 없던 영상이면 그 구간을 먼저 받아 적고, 해석이 빠진 문장을 해석
-async function doPart(D: DB, video: any, from: number, to: number) {
+async function doPart(D: DB, video: any, from: number, to: number, dur = 0) {
   const p = video.progress || {};
-  if (video.source === "gemini" && !(p.heard || []).includes(from)) {
-    const r = await transcribeWindow(video.youtube_id, video.title || "", from, p.variant || 0, to - from);
+  if (video.source === "gemini" && !(p.fine || []).includes(from)) {
+    const r = await transcribeFine(video.youtube_id, video.title || "", from, to, dur, p.variant || 0);
     if (!r.end && r.rows.length) {
+      await D.del(`sentences?video_id=eq.${video.id}&start_sec=gte.${from}&start_sec=lt.${to}`); // 예전에 받아 적은 게 있으면 새 것으로
       await insertSentences(D, video.id, r.rows.map((s, i) => ({ ...s, idx: Math.round(from) * 1000 + i })));
     }
     const [v2] = await D.get(`videos?id=eq.${video.id}&select=progress`);
     const p2 = (v2 && v2.progress) || {};
-    const next: any = { ...p2, heard: [...new Set([...(p2.heard || []), from])], variant: r.variant };
-    if (r.end || (!r.rows.length && from > 0)) next.end_at = Math.min(p2.end_at ?? from, from);
+    const next: any = { ...p2, heard: [...new Set([...(p2.heard || []), from])], fine: [...new Set([...(p2.fine || []), from])], variant: r.variant };
+    const first = !(p.heard || []).includes(from); // 다시 듣는 장면이면 영상 끝으로 보지 않음
+    if (first && (r.end || (!r.rows.length && from > 0)) && !(dur > 0 && to < dur - 1)) next.end_at = Math.min(p2.end_at ?? from, from);
     await setVideo(D, video.id, { progress: next });
-    if (r.end) return { left: 0, done: 0, end: true };
+    if (r.end && first) return { left: 0, done: 0, end: true };
   }
   const rows: Sent[] = await D.get(
     `sentences?video_id=eq.${video.id}&start_sec=gte.${from - 0.01}&start_sec=lt.${to}&select=idx,start_sec,end_sec,en,ko,expressions&order=idx`
@@ -708,7 +746,7 @@ export async function handle(req: Request): Promise<Response> {
     const from = Math.max(0, Math.floor(Number(body.from) || 0));
     const to = Math.min(from + 600, Math.max(from + 1, Math.ceil(Number(body.to) || from + 180)));
     try {
-      return json(await doPart(D, video, from, to));
+      return json(await doPart(D, video, from, to, Math.max(0, Number(body.dur) || 0)));
     } catch (e) {
       const st = (e as any).status;
       const msg = st === 429 ? "Gemini 무료 사용량을 잠깐 다 썼어요. 1분쯤 뒤에 다시 눌러 주세요." : String((e as Error).message || e);
